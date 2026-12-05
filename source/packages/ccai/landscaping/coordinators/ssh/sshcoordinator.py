@@ -24,7 +24,7 @@ from ccai.landscaping.coordinatorbase import CoordinatorBase
 from ccai.landscaping.landscapeparameters import LandscapeActivationParams
 from ccai.landscaping.landscapedevice import LandscapeDevice
 from ccai.landscaping.coordinators.ssh.sshdevice import SshDevice
-from ccai.landscaping.extensions.protocol.sshprotocolextension import SshProtocolExtension
+from ccai.landscaping.extensions.protocol.sshprotocolextension import SshProtocolExtension, get_host_key_options
 
 if TYPE_CHECKING:
     from ccai.landscaping.landscape import Landscape
@@ -121,7 +121,13 @@ class SshCoordinator(CoordinatorBase):
                 )
                 raise ConfigurationError(errmsg)
 
-        ssh_ext = SshProtocolExtension(host, device.ssh_credential, users=users, port=port, jump=jump)
+        # The host key of the device is checked, unless its configuration, or the landscape-wide
+        # default in the 'apod.environment' section, opts out of it
+        host_key_defaults = landscape.layer_configuration.get_host_key_defaults()
+        verify_host_keys, known_hosts_path = get_host_key_options(device_info, host_key_defaults)
+
+        ssh_ext = SshProtocolExtension(host, device.ssh_credential, users=users, port=port, jump=jump,
+                                       verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path)
         ssh_ext.initialize(coord_ref, device_ref, host, host, device_info)
         
         with self.begin_locked_coordinator_scope() as locked:

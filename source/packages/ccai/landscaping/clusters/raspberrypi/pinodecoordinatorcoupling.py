@@ -15,12 +15,15 @@ __credits__ = []
 
 from ccai.landscaping.clusters.constants import INTEGRATION_CLASS_FOR_RASPBERRYPI_NODE
 from ccai.landscaping.clusters.nodecoordinatorcouplingbase import NodeCoordinatorCouplingBase
+from ccai.landscaping.clusters.raspberrypi.pinodecoordinator import PiNodeCoordinator
 
 
 class PiNodeCoordinatorCoupling(NodeCoordinatorCouplingBase):
     """
         The LinuxClientCoordinatorCoupling handle the requirement registration for the Linux coordinator.
     """
+
+    COORDINATOR_TYPE = PiNodeCoordinator
 
     integration_class: str = INTEGRATION_CLASS_FOR_RASPBERRYPI_NODE
 

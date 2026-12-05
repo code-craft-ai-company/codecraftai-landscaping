@@ -24,7 +24,7 @@ from ccai.errors.exceptions import ConfigurationError, AbstractMethodError
 from ccai.credentials.basecredential import BaseCredential
 from ccai.landscaping.friendlyidentifier import FriendlyIdentifier
 
-from ccai.landscaping.coordinatorbase import CoordinatorBase
+from ccai.landscaping.coordinatorbase import CoordinatorBase, resolve_user_credentials
 from ccai.landscaping.extensions.control.controlextension import ControlExtension
 from ccai.landscaping.extensions.protocol.protocolextension import ProtocolExtension
 from ccai.landscaping.landscapeparameters import LandscapeActivationParams
@@ -147,9 +147,11 @@ class ServiceCoordinatorBase(CoordinatorBase):
             if "host" in service_info:
                 host = service_info["host"]
 
+                # The 'users' of the configuration names credentials, the SSH agent takes the
+                # table of the credential objects.
                 users = None
                 if "users" in service_info:
-                    users = service_info["users"]
+                    users = resolve_user_credentials(landscape, service_info["users"])
 
                 port = 22
                 if "port" in service_info:

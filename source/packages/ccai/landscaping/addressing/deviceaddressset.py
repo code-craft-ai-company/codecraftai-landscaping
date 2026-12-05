@@ -90,7 +90,10 @@ class DeviceAddressSet:
             Look up an overlay-plane address.
 
             :param provider: The overlay provider name. When ``None``,
-                the first-inserted provider's address is returned.
+                the address of the first-inserted provider that has a
+                populated address is returned. A provider whose address
+                was cleared or is empty does not hide the providers that
+                were inserted after it.
 
             :returns: The overlay address, or ``None`` when not populated.
         """
@@ -99,9 +102,10 @@ class DeviceAddressSet:
         if len(self._overlay) == 0:
             rtnval = None
         elif provider is None:
-            first_key = next(iter(self._overlay))
-            candidate = self._overlay[first_key]
-            rtnval = self._filter_empty(candidate)
+            for candidate in self._overlay.values():
+                rtnval = self._filter_empty(candidate)
+                if rtnval is not None:
+                    break
         elif provider in self._overlay:
             candidate = self._overlay[provider]
             rtnval = self._filter_empty(candidate)

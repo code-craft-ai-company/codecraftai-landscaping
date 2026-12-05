@@ -15,11 +15,26 @@ import socket
 from typing import List, Tuple
 import weakref
 
+from ccai.errors.exceptions import ConfigurationError
+
 from ccai.landscaping.services.servicecoordinatorbase import ServiceCoordinatorBase
 from ccai.landscaping.landscapeparameters import LandscapeActivationParams
 from ccai.landscaping.extensions.control.controlextension import ControlExtension
 from ccai.landscaping.extensions.control.dlipowercontrolextension import DliPowerControlExtension
 from ccai.interop.protocols.power.dlipower.dlipowerclient import DliPowerRestClient
+
+# The scheme used for a power switch whose service configuration does not have a 'scheme'
+DLI_DEFAULT_SCHEME = "http"
+
+# The port used for each scheme, when the service configuration does not have a 'port'
+DLI_DEFAULT_PORTS = {
+    "http": 80,
+    "https": 443
+}
+
+# The number of outlets that are registered for every power switch
+DLI_OUTLET_COUNT = 8
+
 
 class DliPowerCoordinator(ServiceCoordinatorBase):
     """
@@ -35,6 +50,10 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
         """
         super().__init__(lscape, *args, **kwargs)
         self._cl_control_extensions = {}
+
+        # The control extensions only hold a weak reference to their REST client, so the
+        # coordinator owns the clients, one per power switch host, for its whole life.
+        self._cl_clients = {}
         return
 
     @property
@@ -61,15 +80,16 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
                         break
 
                 if credential:
-                    port = 80
+                    scheme = self._get_service_scheme(svc.service_config)
+
+                    port = DLI_DEFAULT_PORTS[scheme]
                     if "port" in svc.service_config:
                         port = svc.service_config["port"]
 
-                    client = None
-
-                    # For DLI Power, typically 8 outlets.
-                    # In robust implementation, this might be configurable per device.
-                    for outlet_idx in range(1, 9):
+                    # The landscape numbers the outlets of a switch 1 to 8, the way they are
+                    # labeled on the unit.  The DLI REST api addresses them with a 0-based index.
+                    # In robust implementation, the outlet count might be configurable per device.
+                    for outlet_idx in range(1, DLI_OUTLET_COUNT + 1):
                         # control_key format: "power: outlet={outlet_idx} server='{host}'"
                         # keys are sorted: outlet, server
                         control_key = f"power: outlet={outlet_idx} server={repr(host)}"
@@ -78,11 +98,13 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
                             ext = self._cl_control_extensions[control_key]
                             extensions.append((control_key, ext))
                         else:
+                            client = self._cl_clients.get(host, None)
                             if client is None:
-                                # Create the shared client for this service
-                                client = DliPowerRestClient(host, credential, port=port)
+                                # Create the shared client for this service and keep it referenced
+                                client = DliPowerRestClient(host, credential, port=port, scheme=scheme)
+                                self._cl_clients[host] = client
 
-                            ext = DliPowerControlExtension(client, outlet_idx)
+                            ext = DliPowerControlExtension(client, outlet_idx - 1)
 
                             coord_ref = weakref.ref(self)
 
@@ -131,7 +153,9 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
             host = svc.host
             ipaddr = svc.ipaddr
 
-            port = 80
+            scheme = self._get_service_scheme(svc.service_config)
+
+            port = DLI_DEFAULT_PORTS[scheme]
             if "port" in svc.service_config:
                 port = int(svc.service_config["port"])
 
@@ -144,4 +168,27 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
                 results.append((host, ipaddr, False, None, None, xcpt))
 
         return results
+
+    def _get_service_scheme(self, service_config: dict) -> str:
+        """
+            Gets the url scheme that is used to talk to a power switch, from the optional 'scheme'
+            item of its service configuration.
+
+            :param service_config: The configuration dictionary of the power switch service.
+
+            :returns: The url scheme, 'http' when the configuration does not have a 'scheme'.
+
+            :raises ConfigurationError: When the 'scheme' is not one of 'http' or 'https'.
+        """
+        scheme = DLI_DEFAULT_SCHEME
+
+        if "scheme" in service_config:
+            scheme = str(service_config["scheme"]).strip().lower()
+
+            if scheme not in DLI_DEFAULT_PORTS:
+                errmsg = "The 'scheme' of a DLI power switch must be 'http' or 'https'. scheme={}".format(
+                    repr(service_config["scheme"]))
+                raise ConfigurationError(errmsg)
+
+        return scheme
 

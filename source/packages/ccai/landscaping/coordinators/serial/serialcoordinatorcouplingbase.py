@@ -99,7 +99,8 @@ class SerialCoordinatorCouplingBase(CoordinatorCoupling):
             reports for devices devices based on the coordinator.
         """
 
-        config_errors = [], scan_results = {}
+        config_errors = []
+        scan_results = {}
 
         return config_errors, scan_results
 

@@ -507,11 +507,12 @@ class LandscapeOperationalLayer(LandscapingLayerBase):
         
         selected_clusters = []
 
+        # The candidates are walked in order so that the result keeps the declaration
+        # order, whichever combination of filters is passed.
         if include_filters is None:
             selected_clusters = candidate_clusters
         else:
-            while len(candidate_clusters):
-                dev = candidate_clusters.pop()
+            for dev in candidate_clusters:
                 for ifilter in include_filters:
                     if ifilter.should_include(dev):
                         selected_clusters.append(dev)
@@ -522,8 +523,7 @@ class LandscapeOperationalLayer(LandscapingLayerBase):
 
             selected_clusters = []
 
-            while len(candidate_clusters):
-                dev = candidate_clusters.pop()
+            for dev in candidate_clusters:
                 is_excluded = False
                 for xfilter in exclude_filters:
                     if xfilter.should_exclude(dev):

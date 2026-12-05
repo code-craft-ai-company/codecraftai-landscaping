@@ -16,10 +16,11 @@ from typing import List, Optional, TYPE_CHECKING
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import weakref
 
-from ccai.errors.exceptions import CommandError
+from ccai.errors.exceptions import CommandError, SemanticError
 
 from ccai.credentials.sshcredential import SshCredential
 from ccai.xmodules.xformatting import format_command_result
@@ -33,6 +34,34 @@ if TYPE_CHECKING:
 
 
 TEMPLATE_FILE_SUDO_CONFIG = "/etc/sudoers.d/77-automation-{username}"
+
+# The characters that cannot be used in the name of a file in '/etc/sudoers.d'.  The sudoers
+# '@includedir' directive skips the files whose name contains a '.' or ends with a '~'.
+SUDO_CONFIG_UNUSABLE_NAME_CHARS = (".", "~")
+
+# The prefix of the private folder, in the remote '/tmp', that files are staged in before
+# they are installed with 'sudo'.
+TEMPLATE_REMOTE_STAGING_FOLDER = "/tmp/ccai-staging-{token}"
+
+
+def sudo_config_file_for_user(username: str) -> str:
+    """
+        Gets the path of the sudoers drop-in file that is used for a user.  The characters of the
+        user name that would make 'sudo' skip the file are replaced with an underscore, the rule
+        inside of the file keeps the real user name.
+
+        :param username: The name of the user that the drop-in file is for.
+
+        :returns: The path of the drop-in file in '/etc/sudoers.d'.
+    """
+    safe_username = username
+    for unusable_char in SUDO_CONFIG_UNUSABLE_NAME_CHARS:
+        safe_username = safe_username.replace(unusable_char, "_")
+
+    user_cfg_file = TEMPLATE_FILE_SUDO_CONFIG.format(username=safe_username)
+
+    return user_cfg_file
+
 
 class ConfigureExt:
     """
@@ -125,15 +154,27 @@ class ConfigureExt:
             sudo_username = sshcred.username
             sudo_password = sshcred.password
 
-        fill_dict = {"username": sudo_username}
-        user_cfg_file = TEMPLATE_FILE_SUDO_CONFIG.format(**fill_dict)
+        if sudo_password is None:
+            errmsg = "A 'sudo_password' is required in order to enable no password sudo for user `{}`.".format(sudo_username)
+            raise SemanticError(errmsg)
+
+        user_cfg_file = sudo_config_file_for_user(sudo_username)
 
         with client.ssh.open_session(basis_session=basis_session) as session:
 
             inner_cmd = f"[[ -f {shlex.quote(user_cfg_file)} ]] && echo 0 || echo 1"
             sudo_file_exists_cmd = f"printf '%s\\n' {shlex.quote(sudo_password)} | sudo -S bash -c {shlex.quote(inner_cmd)}"
             status, stdout, stderr = session.run_cmd(sudo_file_exists_cmd)
-            if int(stdout.strip()) == 1:
+            if status != 0:
+                # The check itself failed, for example when 'sudo' rejected the password, so there
+                # is no answer to parse.  Redact the sudo password before it reaches the exception
+                # text / logs.
+                redacted_cmd = sudo_file_exists_cmd.replace(shlex.quote(sudo_password), "'***'")
+                errmsg = format_command_result(f"Error while checking for the sudo config of user `{sudo_username}`.",
+                                            redacted_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                raise CommandError(errmsg, status, stdout, stderr)
+
+            if stdout.strip() == "1":
 
                 sudo_grp_cmd = f"printf '%s\\n' {shlex.quote(sudo_password)} | sudo -S usermod -aG sudo {shlex.quote(sudo_username)}"
                 status, stdout, stderr = session.run_cmd(sudo_grp_cmd)
@@ -213,8 +254,53 @@ class ConfigureExt:
 
         client = self.client
 
+        # The files that are installed with 'sudo' are staged in a folder that only the ssh user
+        # can get into, and whose name another user of the remote machine cannot predict.
+        staging_folder = TEMPLATE_REMOTE_STAGING_FOLDER.format(token=secrets.token_hex(16))
+
+        with client.ssh.open_session(basis_session=basis_session) as session:
+
+            # 'mkdir' without '-p' fails if anything, including a symbolic link, already has the
+            # name, so a folder that this command created is known to be ours.
+            mkstaging_cmd = f"mkdir -m 700 {shlex.quote(staging_folder)}"
+            status, stdout, stderr = session.run_cmd(mkstaging_cmd)
+            if status != 0:
+                errmsg = format_command_result(f"Error while attempting to create the staging folder for `{svcname}`.",
+                                            mkstaging_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                raise CommandError(errmsg, status, stdout, stderr)
+
+            try:
+                self._install_systemd_service_from_staging(staging_folder, svcname, svcuser, source_svc_config_file, pidfolder=pidfolder,
+                    optfolder=optfolder, runtime_config_file=runtime_config_file, basis_session=session)
+            finally:
+                # No exception is handled here, the staging folder is removed whether or not the install worked.
+                rmstaging_cmd = f"rm -fr {shlex.quote(staging_folder)}"
+                session.run_cmd(rmstaging_cmd)
+
+        return
+
+
+    def _install_systemd_service_from_staging(self, staging_folder: str, svcname: str, svcuser: str, source_svc_config_file: str,
+                                              pidfolder: Optional[str] =  None, optfolder: Optional[str] =  None,
+                                              runtime_config_file: Optional[str] = None, basis_session: Optional[SshSession] = None):
+        """
+            Performs the steps of :meth:`install_systemd_service`.  The files that are pushed to the remote
+            machine are staged in the private staging folder that was created for the install.
+
+            :param staging_folder: The private folder on the remote machine to stage the pushed files in.
+            :param svcname: The service name to install.
+            :param svcuser: The user that owns the service.
+            :param source_svc_config_file: Path to the local service configuration file.
+            :param pidfolder: Optional pid directory path.
+            :param optfolder: Optional opt directory path.
+            :param runtime_config_file: Optional runtime configuration file to deploy.
+            :param basis_session: Optional session to base operations on.
+        """
+
+        client = self.client
+
         final_dest_svc_config_file = f"/etc/systemd/system/{svcname}.service"
-        tmp_dest_svc_config_file = f"/tmp/{svcname}.service"
+        tmp_dest_svc_config_file = posixpath.join(staging_folder, f"{svcname}.service")
 
         with client.ssh.open_session(basis_session=basis_session) as session:
 
@@ -237,7 +323,7 @@ class ConfigureExt:
 
                     dest_base_name = os.path.basename(runtime_config_file)
                     dest_runtime_config_file = posixpath.join(optfolder, dest_base_name)
-                    tmp_runtime_config_file = posixpath.join("/tmp", dest_base_name)
+                    tmp_runtime_config_file = posixpath.join(staging_folder, dest_base_name)
 
                     session.file_push(runtime_config_file, tmp_runtime_config_file)
 

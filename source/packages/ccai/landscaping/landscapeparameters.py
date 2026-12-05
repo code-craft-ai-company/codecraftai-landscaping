@@ -19,8 +19,14 @@ from types import SimpleNamespace
 class LandscapeActivationParams(SimpleNamespace):
     """
         Parameter set used to control landscape activation behavior.
+
+        ``require_all_declarations``: when ``True``, a device, serial or service declaration of the
+        landscape whose type has no registered coordinator coupling fails the integration with a
+        :class:`ConfigurationError` that lists the declarations.  The default, ``False``, logs a
+        warning and skips them, because a run only registers the couplings that its tests use.
     """
 
+    require_all_declarations: bool=False
     disable_device_activation: bool=False
     disable_service_activation: bool=False
     allow_missing_devices: bool=False

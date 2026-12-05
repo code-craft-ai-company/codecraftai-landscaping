@@ -217,11 +217,13 @@ class VPNCoordinatorCoupling:
     @staticmethod
     def _device_tags(device: Any) -> List[str]:
         """
-            Extract the tag list from a landscape device.
+            Extract the VPN tag list from a landscape device.
 
-            Looks for ``tags`` first (modern surface), falling back to
-            the ``FEATURE_TAGS`` class attribute for compatibility with
-            today's :class:`LandscapeDevice`.
+            Looks for ``vpn_advertise_tags`` first, which is where a
+            :class:`LandscapeDevice` carries the tags declared under
+            ``devices[*].vpn.advertise_tags``, falling back to ``tags``
+            when the device advertises none.  The ``FEATURE_TAGS`` class
+            attribute is not consulted, feature tags are not VPN tags.
 
             :param device: The landscape device.
 
@@ -229,13 +231,13 @@ class VPNCoordinatorCoupling:
                 exposes no tag-like attribute.
         """
         rtnval: List[str] = []
-        candidate = getattr(device, "tags", None)
-        if candidate is not None:
-            rtnval = list(candidate)
+        advertised = getattr(device, "vpn_advertise_tags", None)
+        if advertised is not None and len(advertised) > 0:
+            rtnval = list(advertised)
         else:
-            legacy = getattr(device, "FEATURE_TAGS", None)
-            if legacy is not None:
-                rtnval = list(legacy)
+            candidate = getattr(device, "tags", None)
+            if candidate is not None:
+                rtnval = list(candidate)
         return rtnval
 
     @staticmethod
@@ -314,6 +316,36 @@ class VPNCoordinatorCoupling:
             key = self._normalise_hostname(record.hostname)
             if key is not None:
                 rtnval[key] = record
+        return rtnval
+
+    def _find_hostname_collisions(self,
+                                  records: List[VPNDeviceRecord]) -> Dict[str, List[VPNDeviceRecord]]:
+        """
+            Find the normalised hostnames that more than one control
+            plane device carries.  A hostname that is shared by peers
+            cannot be used to pick the peer of a landscape device.
+
+            :param records: The records returned by
+                :meth:`IVPNControlPlane.list_devices`.
+
+            :returns: A mapping of ``lower(hostname) -> [VPNDeviceRecord, ...]``
+                that only has the hostnames carried by records with
+                more than one distinct ``device_id``.
+        """
+        by_hostname: Dict[str, List[VPNDeviceRecord]] = {}
+        for record in records:
+            key = self._normalise_hostname(record.hostname)
+            if key is not None:
+                if key not in by_hostname:
+                    by_hostname[key] = []
+                known_ids = [known.device_id for known in by_hostname[key]]
+                if record.device_id not in known_ids:
+                    by_hostname[key].append(record)
+
+        rtnval: Dict[str, List[VPNDeviceRecord]] = {}
+        for key, key_records in by_hostname.items():
+            if len(key_records) > 1:
+                rtnval[key] = key_records
         return rtnval
 
     def _records_matching_tag(self,
@@ -439,14 +471,16 @@ class VPNCoordinatorCoupling:
                       index: Dict[str, VPNDeviceRecord],
                       records: List[VPNDeviceRecord],
                       aspects: AspectsLandscapeCoupling,
-                      ambiguous_acc: List[str]) -> Optional[VPNDeviceRecord]:
+                      ambiguous_acc: List[str],
+                      collisions: Optional[Dict[str, List[VPNDeviceRecord]]] = None) -> Optional[VPNDeviceRecord]:
         """
             Resolve the best control-plane record for a landscape
             device.
 
             Hostname matches are preferred over tag matches. A tag match
-            that resolves to multiple records is either raised or
-            recorded depending on ``aspects.raise_on_ambiguous``.
+            that resolves to multiple records, or a hostname that more
+            than one peer carries, is either raised or recorded
+            depending on ``aspects.raise_on_ambiguous``.
 
             :param device: The landscape device.
             :param index: The hostname index.
@@ -455,15 +489,38 @@ class VPNCoordinatorCoupling:
             :param aspects: The landscape coupling aspects.
             :param ambiguous_acc: Accumulator for ambiguous-match device
                 identifiers (lenient mode only).
+            :param collisions: The hostnames that more than one peer
+                carries, from :meth:`_find_hostname_collisions`.
 
             :returns: The matching :class:`VPNDeviceRecord`, or ``None``
                 when no unambiguous match could be found.
 
             :raises: :class:`VPNCoordinatorAmbiguousMatchError` when a
-                tag match resolves to multiple records and
-                ``aspects.raise_on_ambiguous`` is ``True``.
+                tag match or a hostname match resolves to multiple
+                records and ``aspects.raise_on_ambiguous`` is ``True``.
         """
         hostname = self._normalise_hostname(self._device_hostname(device))
+
+        if collisions is not None and hostname is not None and hostname in collisions:
+            # More than one peer claims the hostname of this device.  Which of them is the
+            # device cannot be told from the hostname, and a peer that took the name of a
+            # device must not get its overlay address, so no record is matched at all.
+            candidate_ids = [cr.device_id for cr in collisions[hostname]]
+            if aspects.raise_on_ambiguous:
+                err_msg_lines = ["Hostname match resolved to multiple VPN device records."]
+                err_msg_lines.append("DEVICE:   {}".format(self._device_identifier(device)))
+                err_msg_lines.append("PROVIDER: {}".format(self._provider))
+                err_msg_lines.append("HOSTNAME: {}".format(hostname))
+                err_msg_lines.append("CANDIDATES:")
+                for cid in candidate_ids:
+                    err_msg_lines.append("    {}".format(cid))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise VPNCoordinatorAmbiguousMatchError(err_msg)
+
+            ambiguous_acc.append(self._device_identifier(device))
+            rtnval: Optional[VPNDeviceRecord] = None
+            return rtnval
+
         hostname_match: Optional[VPNDeviceRecord] = None
         if hostname is not None and hostname in index:
             hostname_match = index[hostname]
@@ -473,7 +530,7 @@ class VPNCoordinatorCoupling:
         if len(tags) > 0:
             tag_matches = self._records_matching_any_tag(tags, records)
 
-        rtnval: Optional[VPNDeviceRecord] = None
+        rtnval = None
 
         if hostname_match is not None:
             if len(tag_matches) > 0:
@@ -529,7 +586,8 @@ class VPNCoordinatorCoupling:
                 outcome.
 
             :raises: :class:`VPNCoordinatorAmbiguousMatchError` when a
-                tag match is ambiguous and
+                tag match is ambiguous, or the hostname of a device is
+                carried by more than one peer, and
                 ``aspects.raise_on_ambiguous`` is ``True``.
             :raises: :class:`ConfigurationError` when a device declares
                 ``vpn.managed=True`` and no client factory is configured.
@@ -538,13 +596,15 @@ class VPNCoordinatorCoupling:
         records = self._control_plane.list_devices(aspects=cp_aspects)
 
         index = self._build_index(records)
+        collisions = self._find_hostname_collisions(records)
 
         result = VPNCouplingResult(provider=self._provider)
 
         for device in devices:
             match = self._match_device(device=device, index=index,
                                        records=records, aspects=aspects,
-                                       ambiguous_acc=result.ambiguous_tag_matches)
+                                       ambiguous_acc=result.ambiguous_tag_matches,
+                                       collisions=collisions)
 
             if match is None:
                 result.unmatched = result.unmatched + 1

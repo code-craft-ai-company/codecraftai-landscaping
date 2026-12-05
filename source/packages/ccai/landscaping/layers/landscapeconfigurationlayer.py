@@ -54,9 +54,36 @@ from ccai.landscaping.landscapeparameters import (
 if TYPE_CHECKING:
     from ccai.landscaping.landscape import Landscape
 
+# The sections of the 'apod' that do not hold device declarations.  The 'serial' section is
+# read by 'locked_get_serial_configs', its items carry a 'serialType' and no 'deviceType'.  The
+# 'environment' section is a mapping of landscape-wide settings.  A 'power' section is no longer
+# supported (power switches are services, see APOD_POWER_SECTION_ERROR), it is rejected when the
+# landscape is validated and it stays listed here so it is never read as a device section.
 APOD_RESERVED_SECTIONS = [
-    "controller"
+    "controller",
+    "environment",
+    "power",
+    "serial"
 ]
+
+# The message of the validation error for an 'apod.power' section.  Power switches are declared
+# in one place only, as services under 'infrastructure.services', and a device refers to the
+# switch and outlet that powers it from its 'features.power' item.
+APOD_POWER_SECTION_ERROR = (
+    "The 'apod.power' section is not supported.  Declare each power switch as a service under "
+    "'infrastructure.services' instead (a DLI switch is 'serviceType: network/power/dli-power' with "
+    "its 'host', 'name' and a 'basic' credential in 'credentials'), and refer to it from the "
+    "'features.power' item of a device with 'server: <host of the switch>' and 'outlet: <1-8>'."
+)
+
+# The items of the 'apod.environment' section that are landscape-wide defaults for the SSH host
+# key checking of every device and service.  An item of the same name on a device or service
+# declaration overrides the default.  See 'sshprotocolextension.get_host_key_options'.
+ENVIRONMENT_HOST_KEY_ITEMS = [
+    "verify_host_keys",
+    "known_hosts_path"
+]
+
 
 class LandscapeConfigurationLayer(LandscapingLayerBase):
     """
@@ -180,11 +207,12 @@ class LandscapeConfigurationLayer(LandscapingLayerBase):
 
         selected_configs = []
 
+        # The candidates are walked in order so that the result keeps the declaration
+        # order, whichever combination of filters is passed.
         if include_filters is None:
             selected_configs = candidate_configs
         else:
-            while len(candidate_configs):
-                dev = candidate_configs.pop()
+            for dev in candidate_configs:
                 for ifilter in include_filters:
                     if ifilter.should_include(dev):
                         selected_configs.append(dev)
@@ -195,8 +223,7 @@ class LandscapeConfigurationLayer(LandscapingLayerBase):
 
             selected_configs = []
 
-            while len(candidate_configs):
-                dev = candidate_configs.pop()
+            for dev in candidate_configs:
                 is_excluded = False
                 for xfilter in exclude_filters:
                     if xfilter.should_exclude(dev):
@@ -207,18 +234,30 @@ class LandscapeConfigurationLayer(LandscapingLayerBase):
 
         return selected_configs
 
-    def get_power_configs(self) -> List[dict]:
+    def get_host_key_defaults(self) -> Dict[str, Any]:
         """
-            Returns power configuration dictionaries from the landscape.
+            Returns the landscape-wide defaults for the SSH host key checking, the 'verify_host_keys'
+            and 'known_hosts_path' items of the 'apod.environment' section.  An item of the same name
+            on a device or service declaration overrides the default.
+
+            :returns: A dictionary with the host key items that the 'apod.environment' section has,
+                      empty when the landscape does not declare any.
         """
         lscape = self.landscape
 
-        power_configs = []
+        host_key_defaults = {}
 
         with lscape.begin_locked_landscape_scope() as locked:
-            power_configs = self.locked_get_power_configs()
+            if self._landscape_info is not None and "apod" in self._landscape_info:
+                pod_info = self._landscape_info["apod"]
+                if "environment" in pod_info:
+                    envinfo = pod_info["environment"]
+                    if envinfo is not None:
+                        for item_name in ENVIRONMENT_HOST_KEY_ITEMS:
+                            if item_name in envinfo:
+                                host_key_defaults[item_name] = envinfo[item_name]
 
-        return power_configs
+        return host_key_defaults
 
     def get_serial_configs(self) -> List[dict]:
         """
@@ -250,27 +289,6 @@ class LandscapeConfigurationLayer(LandscapingLayerBase):
             service_configs = self.locked_get_service_configs()
 
         return service_configs
-
-
-    def attach_to_environment(self):
-        """
-            Provides installed coordinator couplings an opportunity to inspect
-            the landscape configuration and perform any custom initialization.
-        """
-
-        lscape = self.landscape
-
-        # During the landscape initialization and before we start creating devices, give
-        # all of the installed coordinator couplings and opportunity to peek at the configuration
-        # and perform any special validation or internal initialization, this also provides the
-        # integrations with a first glance at the test landscape after the configuration files
-        # have been loaded.
-        integ_coupling_table = lscape.installed_integration_couplings
-        for integ_key in integ_coupling_table:
-            integ_coupling = integ_coupling_table[integ_key]
-            integ_coupling.attach_to_environment(lscape)
-
-        return
 
     def initialize_credentials(self) -> None:
         """
@@ -443,28 +461,6 @@ class LandscapeConfigurationLayer(LandscapingLayerBase):
         return device_config_list
 
 
-    def locked_get_power_configs(self) -> List[dict]:
-        """
-            Returns the list of device configurations from the landscape.  This will
-            skip any device that have a "skip": true declared in the configuration.
-
-            ..note: It is assumed that this call is being made in a thread safe context
-            or with the landscape lock held.
-        """
-
-        power_config_list = []
-
-        if self._landscape_info is None:
-            return power_config_list
-
-        if "apod" in self._landscape_info:
-            pod_info = self._landscape_info["apod"]
-            if "power" in pod_info:
-                for power_config_info in pod_info["power"]:
-                    power_config_list.append(power_config_info)
-
-        return power_config_list
-    
     def locked_get_serial_configs(self) -> List[dict]:
         """
             Returns the list of serial manager configurations from the landscape.  This will
@@ -570,10 +566,13 @@ class LandscapeConfigurationLayer(LandscapingLayerBase):
             podinfo = landscape_info["apod"]
             for section in podinfo:
                 if section == "environment":
-                    envinfo = landscape_info["environment"]
+                    envinfo = podinfo[section]
                     child_errors, child_warnings = self.validate_landscape_environment(envinfo)
                     errors.extend(child_errors)
                     warnings.extend(child_warnings)
+                elif section == "power":
+                    # Power switches are services, the 'apod.power' section is rejected
+                    errors.append(("apod.power", APOD_POWER_SECTION_ERROR))
                 else:
                     section_items = podinfo[section]
                     child_errors, child_warnings = self.validate_landscape_pod_section(section, section_items)
