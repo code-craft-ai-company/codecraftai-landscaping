@@ -15,6 +15,8 @@ __credits__ = []
 
 from typing import Any, Dict, Optional, TYPE_CHECKING
 
+import weakref
+
 from ccai.credentials.basecredential import BaseCredential
 from ccai.landscaping.clusters.nodecoordinatorbase import NodeCoordinatorBase
 
@@ -22,8 +24,8 @@ from ccai.landscaping.clusters.constants import INTEGRATION_CLASS_FOR_RASPBERRYP
 from ccai.landscaping.clusters.raspberrypi.pinode import PiNode
 from ccai.landscaping.clusters.raspberrypi.picluster import PiCluster
 
-from ccai.interop.protocols.ssh.sshagent import SshAgent
 from ccai.landscaping.coordinators.ssh.sshcoordinator import INTEGRATION_CLASS_NETWORK_SSH
+from ccai.landscaping.extensions.protocol.sshprotocolextension import SshProtocolExtension, get_host_key_options
 
 if TYPE_CHECKING:
     from ccai.landscaping.landscape import Landscape
@@ -53,7 +55,7 @@ class PiNodeCoordinator(NodeCoordinatorBase):
     def create_ssh_agent(self, device: PiNode, device_info: Dict[str, Any], host: str, cred: BaseCredential,
                          users: Optional[dict] = None, port: int = 22, pty_params: Optional[dict] = None):
         """
-            Creates and attaches an :class:`SshAgent` to a :class:`PiNode`.
+            Creates and attaches an :class:`SshProtocolExtension` to a :class:`PiNode`.
 
             :param device: The Pi node to attach the agent to.
             :param device_info: Configuration information for the node.
@@ -64,7 +66,19 @@ class PiNodeCoordinator(NodeCoordinatorBase):
             :param pty_params: Optional PTY parameters.
         """
 
-        ssh_agent = SshAgent(host, cred, users=users, port=port, pty_params=pty_params)
+        coord_ref = weakref.ref(self)
+        device_ref = weakref.ref(device)
 
-        device.attach_extension(INTEGRATION_CLASS_NETWORK_SSH, ssh_agent)
+        jump = device_info.get("jump", None)
+
+        # The host key of the device is checked, unless its configuration, or the landscape-wide
+        # default in the 'apod.environment' section, opts out of it
+        host_key_defaults = self.landscape.layer_configuration.get_host_key_defaults()
+        verify_host_keys, known_hosts_path = get_host_key_options(device_info, host_key_defaults)
+
+        ssh_ext = SshProtocolExtension(host, cred, users=users, port=port, jump=jump, pty_params=pty_params,
+                                       verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path)
+        ssh_ext.initialize(coord_ref, device_ref, host, host, device_info)
+
+        device.attach_extension(INTEGRATION_CLASS_NETWORK_SSH, ssh_ext)
         return

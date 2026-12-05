@@ -14,12 +14,15 @@ __credits__ = []
 
 
 
-from typing import List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
+import collections.abc
 import threading
 import weakref
 
-from ccai.errors.exceptions import AbstractMethodError
+from ccai.errors.exceptions import AbstractMethodError, ConfigurationError
+
+from ccai.credentials.basecredential import BaseCredential
 
 from ccai.xmodules.xthreading.lockscopes import LockedScope, UnLockedScope
 
@@ -28,6 +31,41 @@ from ccai.landscaping.landscapedevice import LandscapeDevice
 
 if TYPE_CHECKING:
     from ccai.landscaping.landscape import Landscape
+
+def resolve_user_credentials(landscape: "Landscape", users_config: Any) -> Optional[Dict[str, BaseCredential]]:
+    """
+        Resolves the 'users' item of a device or service configuration into the table of credentials
+        that an SSH agent takes as its 'users'.  The 'users' item names credentials, the SSH agent
+        needs the credential objects.
+
+        :param landscape: The :class:`Landscape` whose credential manager is used to look up the credentials.
+        :param users_config: The 'users' item of the configuration.  A list of credential names, or a mapping
+                             of a user role name to the name of the credential that is used for the role.
+
+        :returns: A dictionary of credentials.  The key is the credential name for a list of names and the
+                  user role name for a mapping.  ``None`` when the configuration has no 'users'.
+
+        :raises ConfigurationError: When a credential that is named does not exist, or when the 'users' item
+                                    is not a list or a mapping.
+    """
+    users = None
+
+    if users_config is not None:
+        credmgr = landscape.credential_manager
+
+        if isinstance(users_config, collections.abc.Mapping):
+            users = {}
+            for role_name, cred_name in users_config.items():
+                users[role_name] = credmgr.lookup_credential(cred_name)
+        elif isinstance(users_config, collections.abc.Sequence) and not isinstance(users_config, (str, bytes)):
+            users = credmgr.lookup_multiple_credentials(list(users_config))
+        else:
+            errmsg = "The 'users' of a device or service must be a list of credential names or a mapping of a role to a credential name. users={}".format(
+                repr(users_config))
+            raise ConfigurationError(errmsg)
+
+    return users
+
 
 class CoordinatorBase:
     """

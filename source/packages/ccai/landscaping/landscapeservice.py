@@ -338,19 +338,8 @@ class LandscapeService(FeatureAttachedObject):
         unlkd_scope = UnLockedScope(self._service_lock)
         return unlkd_scope
 
-    def checkout(self) -> None:
-        """
-            Method that makes it convenient to checkout device.
-        """
-        self.landscape.checkout_device(self)
-        return
-
-    def checkin(self) -> None:
-        """
-            Method that makes it convenient to checkin a device.
-        """
-        self.landscape.checkin_device(self)
-        return
+    # NOTE: A service has no 'checkout' / 'checkin'.  Services are shared infrastructure, they are not
+    # in the device pool of the operational layer and are not leased exclusively.
 
     def enhance(self):
         """

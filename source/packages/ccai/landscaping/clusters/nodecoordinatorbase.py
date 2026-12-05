@@ -24,7 +24,7 @@ from ccai.errors.exceptions import ConfigurationError, AbstractMethodError
 from ccai.credentials.basecredential import BaseCredential
 
 from ccai.landscaping.friendlyidentifier import FriendlyIdentifier
-from ccai.landscaping.coordinatorbase import CoordinatorBase
+from ccai.landscaping.coordinatorbase import CoordinatorBase, resolve_user_credentials
 from ccai.landscaping.landscapeparameters import LandscapeActivationParams
 from ccai.landscaping.landscapedevice import LandscapeDevice
 from ccai.landscaping.landscapedevicecluster import LandscapeDeviceCluster
@@ -117,9 +117,11 @@ class NodeCoordinatorBase(CoordinatorBase):
             if "host" in device_info:
                 host = device_info["host"]
 
+                # The 'users' of the configuration names credentials, the SSH agent takes the
+                # table of the credential objects.
                 users = None
                 if "users" in device_info:
-                    users = device_info["users"]
+                    users = resolve_user_credentials(landscape, device_info["users"])
 
                 port = 22
                 if "port" in device_info:
@@ -201,6 +203,11 @@ class NodeCoordinatorBase(CoordinatorBase):
         with self.begin_locked_coordinator_scope() as lkscope:
             self._cl_children[device.identity] = device
 
+            # Register the ip address of the device so that 'lookup_device_by_ip' can find it
+            ipaddr = device.ipaddr
+            if ipaddr is not None:
+                self._cl_ip_to_host_lookup[ipaddr] = device.identity
+
         self.attach_protocol_extensions(landscape, device_info, device)
 
         return fid, device
@@ -261,7 +268,7 @@ class NodeCoordinatorBase(CoordinatorBase):
         self._coord_lock.acquire()
         try:
             if host in self._cl_children:
-                device = self._cl_children[host].basedevice
+                device = self._cl_children[host]
         finally:
             self._coord_lock.release()
 
@@ -283,7 +290,7 @@ class NodeCoordinatorBase(CoordinatorBase):
             if ip in self._cl_ip_to_host_lookup:
                 host = self._cl_ip_to_host_lookup[ip]
                 if host in self._cl_children:
-                    device = self._cl_children[host].basedevice
+                    device = self._cl_children[host]
         finally:
             self._coord_lock.release()
 

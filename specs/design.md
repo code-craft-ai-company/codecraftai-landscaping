@@ -30,7 +30,8 @@ The AutoMojo Landscaping package is a comprehensive test automation framework de
   - Three-phase activation: Configuration → Integration → Operations
   - Thread-safe singleton implementation with initialization gates
   - Layered functionality through MixIn pattern
-  - Device/service checkout/checkin for resource management
+  - Device and cluster checkout/checkin for resource management (services are shared
+    infrastructure and are not checked out)
   - Credential management integration
   - Interactive and non-interactive mode support
 
@@ -49,13 +50,18 @@ The AutoMojo Landscaping package is a comprehensive test automation framework de
   - Configuration file loading and merging (landscape, topology, credentials)
   - Multi-level validation with error and warning reporting
   - Credential manager initialization
-  - Environment attachment for integration couplings
+  - Landscape-wide settings of the `apod.environment` section (e.g. the SSH host key defaults)
+  - It does not call the `attach_to_environment` hook of the couplings; the test sequencer calls it
+    once, after `attach_to_framework`
   - Configuration recording for debugging
 
 ##### Integration Layer (`LandscapeIntegrationLayer`)
 - **Purpose**: Discovers and integrates devices and services into the landscape
 - **Responsibilities**:
   - Device and service initialization from configuration
+  - Declarations whose type has no registered coupling are skipped with a warning; with
+    `LandscapeActivationParams.require_all_declarations=True` they fail the integration with a
+    `ConfigurationError` that lists them
   - Coordinator creation and management
   - Integration coupling registration and dependency management
   - Device grouping and organization
@@ -385,6 +391,11 @@ class FriendlyIdentifier:
 ### Landscape Configuration
 ```yaml
 apod:
+  environment:
+    label: "lab"
+    # Landscape-wide SSH host key defaults; the same item on a device or service overrides it
+    verify_host_keys: false
+    known_hosts_path: "~/lab/known_hosts"
   devices:
     - deviceType: "network/ssh"
       host: "device.example.com"
@@ -393,17 +404,15 @@ apod:
       role: "worker"
       group: "cluster/primary"
       features:
-        power: true
-        serial: false
+        power:
+          server: "power.example.com"
+          outlet: 3
       users:
         admin: "admin-user"
       port: 22
+      verify_host_keys: true
       pty_params:
         timeout: 30
-  power:
-    - powerType: "network/dlipower"
-      host: "power.example.com"
-      credentials: ["power-cred"]
   serial:
     - serialType: "network/tcpserial"
       host: "serial.example.com"
@@ -411,12 +420,34 @@ apod:
 
 infrastructure:
   services:
+    - serviceType: "network/power/dli-power"
+      host: "power.example.com"
+      name: "pdu-1"
+      credentials: ["power-cred"]
     - serviceType: "vmware/vcenter"
       host: "vcenter.example.com"
       credentials: ["vcenter-cred"]
       name: "primary-vcenter"
       group: "vmware-services"
 ```
+
+#### Power switches
+- Power switches are services: they are declared under `infrastructure.services` only (a DLI switch
+  is `serviceType: network/power/dli-power` with its `host`, `name` and a `basic` credential, and the
+  optional `scheme` and `port`).
+- A device names the switch and the outlet (1-8, as labeled on the unit) that powers it in its
+  `features.power` item (`server` is the host of the switch).
+- An `apod.power` section is not supported: the landscape validation rejects it with a
+  `ConfigurationError` that says to declare the switch under `infrastructure.services`.
+
+#### SSH host key checking
+- The SSH host key of every device and service is checked by default (unknown keys are rejected).
+- `verify_host_keys` (boolean) and `known_hosts_path` (an extra known_hosts file) on a device or
+  service declaration control it for that host.
+- The same items in the `apod.environment` section are the landscape-wide defaults, for a lab
+  landscape that would otherwise repeat them on every device; an item on a device or service
+  overrides the default (`LandscapeConfigurationLayer.get_host_key_defaults`,
+  `sshprotocolextension.get_host_key_options`).
 
 ### Topology Configuration
 ```yaml
@@ -439,14 +470,14 @@ topology:
 ```python
 INTEGRATION_CLASS_NETWORK_SSH = "network/ssh"
 INTEGRATION_CLASS_NETWORK_UPNP = "network/upnp"
-INTEGRATION_CLASS_NETWORK_DLIPOWER = "network/dlipower"
+INTEGRATION_CLASS_NETWORK_DLIPOWER = "network/power/dli-power"
 INTEGRATION_CLASS_NETWORK_TCPSERIAL = "network/tcpserial"
 ```
 
 ## Testing Integration
 
 ### Resource Management
-- Devices and services can be checked out/in for exclusive access
+- Devices and clusters can be checked out/in for exclusive access (services are shared)
 - Resource pools prevent conflicts between concurrent tests
 - Automatic cleanup and resource release
 - Cluster-level checkout/checkin for coordinated resource access

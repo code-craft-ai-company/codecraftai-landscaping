@@ -14,14 +14,16 @@ __credits__ = []
 
 from typing import Any, Dict, Optional, TYPE_CHECKING
 
+import weakref
+
 from ccai.credentials.basecredential import BaseCredential
 from ccai.landscaping.clients.clientcoordinatorbase import ClientCoordinatorBase
 
 from ccai.landscaping.clients.constants import INTEGRATION_CLASS_FOR_WINDOWS_CLIENT
 from ccai.landscaping.clients.windows.windowsclient import WindowsClient
 
-from ccai.interop.protocols.ssh.sshagent import SshAgent
 from ccai.landscaping.integrationclasses import INTEGRATION_CLASS_NETWORK_SSH
+from ccai.landscaping.extensions.protocol.sshprotocolextension import SshProtocolExtension, get_host_key_options
 
 if TYPE_CHECKING:
     from ccai.landscaping.landscape import Landscape
@@ -72,7 +74,19 @@ class WindowsClientCoordinator(ClientCoordinatorBase):
             :param pty_params: Optional pseudo terminal parameters.
         """
 
-        ssh_agent = SshAgent(host, cred, users=users, port=port, pty_params=pty_params)
+        coord_ref = weakref.ref(self)
+        device_ref = weakref.ref(device)
 
-        device.attach_extension(INTEGRATION_CLASS_NETWORK_SSH, ssh_agent)
+        jump = device_info.get("jump", None)
+
+        # The host key of the device is checked, unless its configuration, or the landscape-wide
+        # default in the 'apod.environment' section, opts out of it
+        host_key_defaults = self.landscape.layer_configuration.get_host_key_defaults()
+        verify_host_keys, known_hosts_path = get_host_key_options(device_info, host_key_defaults)
+
+        ssh_ext = SshProtocolExtension(host, cred, users=users, port=port, jump=jump, pty_params=pty_params,
+                                       verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path)
+        ssh_ext.initialize(coord_ref, device_ref, host, host, device_info)
+
+        device.attach_extension(INTEGRATION_CLASS_NETWORK_SSH, ssh_ext)
         return

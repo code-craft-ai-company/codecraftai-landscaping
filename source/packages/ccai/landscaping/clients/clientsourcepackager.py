@@ -15,6 +15,8 @@ from typing import Dict
 import fnmatch
 import hashlib
 import os
+import posixpath
+import shlex
 import tempfile
 import zipfile
 
@@ -101,13 +103,22 @@ class ClientSourcePackager:
 
             sroot_path_len = len(self._source_root)
 
-            for dirpath, _, filenames in os.walk(self._source_root, topdown=True):
+            for dirpath, dirnames, filenames in os.walk(self._source_root, topdown=True):
 
                 dirleaf = dirpath[sroot_path_len:].lstrip(os.sep)
 
-                if any(dirleaf.startswith(expfx) for expfx in self.EXCLUDE_DIRECTORY_LEAFS):
-                    logger.info(f"Skipping excluded leaf directory {dirleaf}.")
-                    continue
+                # Prune the excluded directories in place, so that 'os.walk' does not descend into
+                # them.  The names are compared exactly, a directory is not excluded because its
+                # name or its path starts with an excluded name.
+                is_top_level = dirleaf == ""
+
+                kept_dirnames = []
+                for dname in dirnames:
+                    if self._is_excluded_directory(dname, is_top_level):
+                        logger.info(f"Skipping excluded leaf directory {os.path.join(dirleaf, dname)}.")
+                    else:
+                        kept_dirnames.append(dname)
+                dirnames[:] = kept_dirnames
 
                 for fname in filenames:
 
@@ -117,7 +128,8 @@ class ClientSourcePackager:
                     if dirleaf != "":
                         afile = os.path.join(dirleaf, fname)
 
-                    if afile in self.EXCLUDE_FILE_LEAFS:
+                    # The excluded file names are excluded in every directory of the tree
+                    if fname in self.EXCLUDE_FILE_LEAFS:
                         logger.info(f"Skipping excluded file leaf {afile}.")
                         continue
 
@@ -158,20 +170,29 @@ class ClientSourcePackager:
             raise RuntimeError(errmsg)
         
         rmt_home = stdout.strip()
-        if destination.startswith("~"):
-            destination = destination.replace("~", rmt_home)
+
+        # Only a leading '~' stands for the remote home directory
+        if destination == "~" or destination.startswith("~/"):
+            destination = rmt_home + destination[1:]
 
         lcl_filename = os.path.join(self._cache_dir, package_name)
-        rmt_filename = os.path.join(rmt_home, package_name)
+
+        # The remote paths are paths on a Linux host, so they are joined with 'posixpath'.  Every path
+        # that is put into a command is quoted, so that it reaches the remote command as one argument
+        # and nothing in it is interpreted by the remote shell.
+        rmt_filename = posixpath.join(rmt_home, package_name)
+
+        quoted_destination = shlex.quote(destination)
+        quoted_rmt_filename = shlex.quote(rmt_filename)
 
         if force_update:
-            rm_pkg_cmd = f"sudo rm -f {rmt_filename}"
+            rm_pkg_cmd = f"sudo rm -f {quoted_rmt_filename}"
             status, stdout, stderr = session.run_cmd(rm_pkg_cmd)
             if status != 0:
                 errmsg = f"Unable to remove remote package. file={rmt_filename}."
                 raise RuntimeError(errmsg)
             
-            rm_source_cmd = f"sudo rm -fr {destination}"
+            rm_source_cmd = f"sudo rm -fr {quoted_destination}"
             status, stdout, stderr = session.run_cmd(rm_source_cmd)
             if status != 0:
                 errmsg = f"Unable to remove remote source directory. file={destination}."
@@ -179,7 +200,7 @@ class ClientSourcePackager:
 
         session.file_push(lcl_filename, rmt_filename)
 
-        ensure_dest = f"mkdir -p {destination}"
+        ensure_dest = f"mkdir -p {quoted_destination}"
         status, stdout, stderr = session.run_cmd(ensure_dest)
         if status != 0:
             errmsg = "Error attempting to create the destination directory."
@@ -222,7 +243,7 @@ class ClientSourcePackager:
                 errmsg = "Unable to install 'zip' apt package dependency."
                 raise RuntimeError(errmsg)
 
-        unzip_command = f"unzip -od {destination} {rmt_filename}"
+        unzip_command = f"unzip -od {quoted_destination} {quoted_rmt_filename}"
         status, stdout, stderr = session.run_cmd(unzip_command)
         if status != 0:
             errmsg_lines = [
@@ -252,7 +273,10 @@ class ClientSourcePackager:
             errmsg = os.linesep.join(errmsg_lines)
             raise RuntimeError(errmsg)
         
-        rehome_command = f"bash -l -c \"cd {destination}; {destination}/repository-setup/rehome-repository --skip-workspaces\""
+        # The command that the login shell runs is quoted as a whole, after the paths inside of it are quoted
+        rehome_script = posixpath.join(destination, "repository-setup", "rehome-repository")
+        rehome_inner_command = f"cd {quoted_destination}; {shlex.quote(rehome_script)} --skip-workspaces"
+        rehome_command = f"bash -l -c {shlex.quote(rehome_inner_command)}"
         status, stdout, stderr = session.run_cmd(rehome_command)
         if status != 0:
             errmsg_lines = [
@@ -262,7 +286,9 @@ class ClientSourcePackager:
             errmsg = os.linesep.join(errmsg_lines)
             raise RuntimeError(errmsg)
 
-        setup_command = f"bash -l -c \"cd {destination}; EXTRA_POETRY_SETUP_FLAGS='--without dev' {destination}/development/setup-environment reset\""
+        setup_script = posixpath.join(destination, "development", "setup-environment")
+        setup_inner_command = f"cd {quoted_destination}; EXTRA_POETRY_SETUP_FLAGS='--without dev' {shlex.quote(setup_script)} reset"
+        setup_command = f"bash -l -c {shlex.quote(setup_inner_command)}"
         status, stdout, stderr = session.run_cmd(setup_command)
         if status != 0:
             errmsg_lines = [
@@ -274,14 +300,36 @@ class ClientSourcePackager:
         
         lcl_env_fd, lcl_env_file = tempfile.mkstemp()
         os.close(lcl_env_fd)
-        with open(lcl_env_file, 'w+') as envf:
+        # The environment file is for a Linux host, so its lines end with a line feed on every platform
+        with open(lcl_env_file, 'w+', newline="\n") as envf:
             for vname, vval in package_env.items():
-                envf.write(f"{vname}={vval}{os.linesep}")
+                envf.write(f"{vname}={vval}\n")
 
-        rmt_env_file = os.path.join(destination, ".env")
+        rmt_env_file = posixpath.join(destination, ".env")
         session.file_push(lcl_env_file, rmt_env_file)
 
         return
+
+    def _is_excluded_directory(self, dirname: str, is_top_level: bool) -> bool:
+        """
+            Indicates if a directory of the source tree is left out of the package.  A directory is
+            excluded when its name is one of the 'EXCLUDE_DIRECTORY_LEAFS'.  The names that start with
+            a '.' are the directories of tools, such as '.git' and '.venv', and are excluded wherever
+            they are in the tree.  The other names are only excluded at the top level of the tree,
+            a package of the source that happens to have one of the names is still packaged.
+
+            :param dirname: The name of the directory, without its path.
+            :param is_top_level: Indicates if the directory is directly under the source root.
+
+            :returns: ``True`` if the directory is left out of the package.
+        """
+        is_excluded = False
+
+        if dirname in self.EXCLUDE_DIRECTORY_LEAFS:
+            if is_top_level or dirname.startswith("."):
+                is_excluded = True
+
+        return is_excluded
 
     def get_environment(self):
         """

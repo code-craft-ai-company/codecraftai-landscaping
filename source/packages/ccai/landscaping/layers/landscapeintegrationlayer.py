@@ -17,6 +17,10 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
+import os
+
+from ccai.errors.exceptions import ConfigurationError
+
 from ccai.interfaces.iexcludefilter import IExcludeFilter
 from ccai.interfaces.iincludefilter import IIncludeFilter
 
@@ -33,6 +37,7 @@ from ccai.landscaping.landscapedevicegroup import LandscapeDeviceGroup
 from ccai.landscaping.landscapeservice import LandscapeService
 
 from ccai.landscaping.landscapeparameters import (
+    DEFAULT_LANDSCAPE_ACTIVATION_PARAMS,
     LandscapeActivationParams
 )
 
@@ -55,8 +60,12 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
         # NB: initialise to empty dicts (not None) so the @property accessors
         # below — which call ``.copy()`` unconditionally — never AttributeError
         # when a config-init path runs but a per-category init path (e.g.
-        # `_initialize_landscape_power`) is skipped because device activation
+        # `_initialize_landscape_serial`) is skipped because device activation
         # is disabled or the relevant coordinators were never registered.
+        #
+        # The power tables stay empty: power switches are services (declared under
+        # 'infrastructure.services'), they are in the service tables.  The tables and
+        # their accessors are kept so that callers of the accessors keep working.
         self._integrated_devices: Dict[str, LandscapeDevice] = {}
         self._integrated_power: Dict[str, Any] = {}
         self._integrated_serial: Dict[str, Any] = {}
@@ -73,7 +82,6 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
         self._coordinators_for_serial = {}
         self._coordinators_for_services = {}
 
-        self._power_request_count = 0
         self._serial_request_count = 0
         return
     
@@ -93,7 +101,8 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
     @property
     def coordinators_for_power(self) -> Dict[str, CoordinatorBase]:
         """
-            Provides a thread safe copy of the power coordinator table.
+            Provides a thread safe copy of the power coordinator table.  The table is empty, power
+            switches are services and their coordinators are in :attr:`coordinators_for_services`.
         """
         coord_table = {}
 
@@ -158,7 +167,8 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
     @property
     def integrated_power(self) -> Dict[str, Any]:
         """
-            Provides a thread safe copy of the integration power dictionary.
+            Provides a thread safe copy of the integration power dictionary.  The dictionary is empty,
+            power switches are services and are in :attr:`integrated_services`.
         """
         ipower = {}
 
@@ -221,11 +231,12 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
 
         selected_devices = []
 
+        # The candidates are walked in order so that the result keeps the declaration
+        # order, whichever combination of filters is passed.
         if include_filters is None:
             selected_devices = candidate_devices
         else:
-            while len(candidate_devices):
-                dev = candidate_devices.pop()
+            for dev in candidate_devices:
                 for ifilter in include_filters:
                     if ifilter.should_include(dev):
                         selected_devices.append(dev)
@@ -236,8 +247,7 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
 
             selected_devices = []
 
-            while len(candidate_devices):
-                dev = candidate_devices.pop()
+            for dev in candidate_devices:
                 is_excluded = False
                 for xfilter in exclude_filters:
                     if xfilter.should_exclude(dev):
@@ -267,11 +277,12 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
 
         selected_services = []
 
+        # The candidates are walked in order so that the result keeps the declaration
+        # order, whichever combination of filters is passed.
         if include_filters is None:
             selected_services = candidate_services
         else:
-            while len(candidate_services):
-                svc = candidate_services.pop()
+            for svc in candidate_services:
                 for ifilter in include_filters:
                     if ifilter.should_include(svc):
                         selected_services.append(svc)
@@ -282,8 +293,7 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
 
             selected_services = []
 
-            while len(candidate_services):
-                svc = candidate_services.pop()
+            for svc in candidate_services:
                 is_excluded = False
                 for xfilter in exclude_filters:
                     if xfilter.should_exclude(svc):
@@ -312,19 +322,18 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
                 if not activation_params.disable_device_activation:
                     # Initialize the devices so we know what they are, this will create a LandscapeDevice object for each device
                     # and register it in the all_devices table where it can be found by the device coordinators for further activation
-                    devices = self._initialize_landscape_devices(layer_config)
+                    devices = self._initialize_landscape_devices(layer_config, activation_params)
 
-                    if self._power_request_count > 0:
-                        self._initialize_landscape_power(layer_config)
-
+                    # A device that is configured for power is attached to its power switch by the
+                    # operational layer, from the control extensions of the power switch services.
                     if self._serial_request_count > 0:
-                        self._initialize_landscape_serial(layer_config)
+                        self._initialize_landscape_serial(layer_config, activation_params)
                 else:
                     self.logger.info("LandscapeIntegrationLayer: 'Device Activation' was disabled.")
                     devices = {}
 
                 if not activation_params.disable_service_activation:
-                    services = self._initialize_landscape_services(layer_config)
+                    services = self._initialize_landscape_services(layer_config, activation_params)
                 else:
                     self.logger.info("LandscapeIntegrationLayer: 'Service Activation' was disabled.")
                     services = {}
@@ -418,11 +427,14 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
         return 
     
 
-    def _initialize_landscape_devices(self, layer_config: LandscapeConfigurationLayer) -> Dict[FriendlyIdentifier, LandscapeDevice]:
+    def _initialize_landscape_devices(self, layer_config: LandscapeConfigurationLayer,
+                                      activation_params: LandscapeActivationParams = DEFAULT_LANDSCAPE_ACTIVATION_PARAMS) -> Dict[FriendlyIdentifier, LandscapeDevice]:
         """
             Creates landscape device objects from configuration.
 
             :param layer_config: The configuration layer containing device info.
+            :param activation_params: Activation parameters, 'require_all_declarations' decides if a
+                                      declaration without a registered coupling is an error.
 
             :returns: Mapping of device identity to landscape device instance.
             :rtype: Dict[FriendlyIdentifier, LandscapeDevice]
@@ -457,9 +469,6 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
 
                     friendly_id, lsdevice = coordinator.create_landscape_device(lscape, dev_config_info)
 
-                    if lsdevice.is_configured_for_power:
-                        self._power_request_count += 1
-
                     if lsdevice.is_configured_for_serial:
                         self._serial_request_count += 1
 
@@ -467,51 +476,22 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
                 else:
                     unrecognized_device_configs.append(dev_config_info)
 
+        self._report_unrecognized_configs("devices", "deviceType", unrecognized_device_configs, activation_params)
+
         return devices
 
 
-    def _initialize_landscape_power(self, layer_config: LandscapeConfigurationLayer):
-        """
-            Initializes landscape power management interfaces.
-
-            :param layer_config: Configuration layer providing power information.
-        """
-        power_configs = layer_config.get_power_configs()
-
-        if len(power_configs) > 0:
-            lscape = self.landscape
-            requested_coupling_table = self._requested_integration_couplings
-
-            if self._integrated_power is None:
-                self._integrated_power = {}
-
-            for pwr_config_info in power_configs:
-                power_type = pwr_config_info["powerType"]
-                power_integ_key = f"apod:power:powerType:{power_type}"
-
-                if power_integ_key in requested_coupling_table:
-                    coord_coupling: CoordinatorCoupling = requested_coupling_table[power_integ_key]
-
-                    coordinator = None
-                    if power_integ_key in self._coordinators_for_power:
-                        coordinator = self._coordinators_for_power[power_integ_key]
-                    else:
-                        coordinator = coord_coupling.create_coordinator(lscape)
-                        self._coordinators_for_power[power_integ_key] = coordinator
-
-                    friendly_id, lsdevice = coordinator.create_landscape_service(lscape, pwr_config_info)
-
-                    self._integrated_power[friendly_id.identity] = lsdevice
-
-        return
-
-
-    def _initialize_landscape_serial(self, layer_config: LandscapeConfigurationLayer):
+    def _initialize_landscape_serial(self, layer_config: LandscapeConfigurationLayer,
+                                     activation_params: LandscapeActivationParams = DEFAULT_LANDSCAPE_ACTIVATION_PARAMS):
         """
             Initializes serial connectivity interfaces for landscape devices.
 
             :param layer_config: Configuration layer providing serial information.
+            :param activation_params: Activation parameters, 'require_all_declarations' decides if a
+                                      declaration without a registered coupling is an error.
         """
+        unrecognized_serial_configs = []
+
         serial_configs = layer_config.get_serial_configs()
 
         if len(serial_configs) > 0:
@@ -538,14 +518,21 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
                     friendly_id, lsdevice = coordinator.create_landscape_device(lscape, serial_config_info)
 
                     self._integrated_serial[friendly_id.identity] = lsdevice
+                else:
+                    unrecognized_serial_configs.append(serial_config_info)
+
+        self._report_unrecognized_configs("serial", "serialType", unrecognized_serial_configs, activation_params)
 
         return
 
-    def _initialize_landscape_services(self, layer_config: LandscapeConfigurationLayer) -> Dict[FriendlyIdentifier, LandscapeService]:
+    def _initialize_landscape_services(self, layer_config: LandscapeConfigurationLayer,
+                                       activation_params: LandscapeActivationParams = DEFAULT_LANDSCAPE_ACTIVATION_PARAMS) -> Dict[FriendlyIdentifier, LandscapeService]:
         """
             Creates landscape service objects from configuration.
 
             :param layer_config: Configuration layer providing service information.
+            :param activation_params: Activation parameters, 'require_all_declarations' decides if a
+                                      declaration without a registered coupling is an error.
 
             :returns: Mapping of service identity to service instances.
             :rtype: Dict[FriendlyIdentifier, LandscapeService]
@@ -583,4 +570,55 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
                 else:
                     unrecognized_service_configs.append(svc_config_info)
 
+        self._report_unrecognized_configs("services", "serviceType", unrecognized_service_configs, activation_params)
+
         return services
+
+    def _report_unrecognized_configs(self, category: str, type_key: str, unrecognized_configs: List[dict],
+                                     activation_params: LandscapeActivationParams = DEFAULT_LANDSCAPE_ACTIVATION_PARAMS):
+        """
+            Reports the declarations of the landscape that were not integrated, because no coordinator
+            coupling was registered for their type.  An automation run only registers the couplings that
+            it uses, so by default a declaration without a coupling is skipped with a warning.  When the
+            activation parameters set 'require_all_declarations', the declarations are an error.
+
+            :param category: The category of the declarations, 'devices', 'serial' or 'services'.
+            :param type_key: The name of the item of a declaration that has its type, such as 'deviceType'.
+            :param unrecognized_configs: The declarations that no registered coordinator coupling matched.
+            :param activation_params: Activation parameters, 'require_all_declarations' decides if the
+                                      declarations are an error.
+
+            :raises ConfigurationError: When there are declarations without a coupling and the activation
+                                        parameters set 'require_all_declarations'.
+        """
+        if len(unrecognized_configs) > 0:
+            is_required = activation_params.require_all_declarations
+
+            if is_required:
+                msg_lines = [
+                    "The landscape declares {} that no registered coordinator coupling integrates, by their '{}'.".format(
+                        category, type_key),
+                    "Register a coupling for each type, or activate without 'require_all_declarations'.",
+                    "NOT INTEGRATED:"
+                ]
+            else:
+                msg_lines = [
+                    "The landscape declares {} that were skipped, no coordinator coupling is registered for their '{}'.".format(
+                        category, type_key),
+                    "SKIPPED:"
+                ]
+
+            for config_info in unrecognized_configs:
+                config_type = config_info.get(type_key, None)
+                config_host = config_info.get("host", None)
+                config_name = config_info.get("name", None)
+                msg_lines.append("    {}={} host={} name={}".format(type_key, repr(config_type), repr(config_host), repr(config_name)))
+
+            msg = os.linesep.join(msg_lines)
+
+            if is_required:
+                raise ConfigurationError(msg)
+
+            self.logger.warning(msg)
+
+        return

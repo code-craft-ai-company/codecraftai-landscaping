@@ -120,26 +120,39 @@ class Landscape:
         with self.begin_locked_landscape_scope() as lkscope:
 
             if not Landscape.instance_initialized:
+                # The initialization is claimed while the lock is held, so that only one thread
+                # runs it.  The claim is given back below if the initialization does not finish.
                 Landscape.instance_initialized = True
-            
-                with self.begin_unlocked_landscape_scope() as ulkscope:
 
-                    self._validate_init_caller()
+                init_succeeded = False
+                try:
+                    with self.begin_unlocked_landscape_scope() as ulkscope:
 
-                    self._layer_install: LandscapeInstallationLayer = None
-                    self._layer_configuration: LandscapeConfigurationLayer = None
-                    self._layer_integration: LandscapeIntegrationLayer = None
-                    self._layer_operational: LandscapeOperationalLayer = None
-                    self._topology_description: TopologyIntegrationLayer = None
+                        self._validate_init_caller()
 
-                    self._landscape_configure_complete = False
-                    self._landscape_integrate_complete = False
-                    self._landscape_startup_complete = False
+                        self._layer_install: LandscapeInstallationLayer = None
+                        self._layer_configuration: LandscapeConfigurationLayer = None
+                        self._layer_integration: LandscapeIntegrationLayer = None
+                        self._layer_operational: LandscapeOperationalLayer = None
+                        self._topology_description: TopologyIntegrationLayer = None
 
-                    # We create our configuration layers in initialize_state to allow for overrides
-                    self._initialize_state()
+                        self._landscape_configure_complete = False
+                        self._landscape_integrate_complete = False
+                        self._landscape_startup_complete = False
 
-                    super().__init__()
+                        # We create our configuration layers in initialize_state to allow for overrides
+                        self._initialize_state()
+
+                        super().__init__()
+
+                        init_succeeded = True
+                finally:
+                    if not init_succeeded:
+                        # No exception is handled here.  The caller was rejected or the initialization
+                        # failed, so the half initialized object must not be kept as the singleton,
+                        # the next call has to create and initialize a new one.
+                        Landscape.instance_initialized = False
+                        Landscape.instance = None
 
         return
     
@@ -228,43 +241,62 @@ class Landscape:
 
         thisType = type(self)
 
+        retry_activation = False
+
         with self.begin_locked_landscape_scope() as lkscope:
 
             if thisType.configuring_thread_id is None:
                 init_thread = threading.current_thread()
                 thisType.configuring_thread_id = init_thread.ident
 
-                # We don't need to hold the landscape lock while initializing
-                # the Landscape because no threads calling the constructor can
-                # exit without the landscape initialization being finished.
-                with self.begin_unlocked_landscape_scope() as ulkscope:
+                configure_succeeded = False
+                try:
+                    # We don't need to hold the landscape lock while initializing
+                    # the Landscape because no threads calling the constructor can
+                    # exit without the landscape initialization being finished.
+                    with self.begin_unlocked_landscape_scope() as ulkscope:
 
-                    self._layer_configuration.load_landscape(activation_params)
+                        self._layer_configuration.load_landscape(activation_params)
 
-                    self._layer_configuration.load_topology(activation_params)
+                        self._layer_configuration.load_topology(activation_params)
 
-                    log_configuration_declarations = thisType.this_app.context.lookup(
-                        ContextPaths.BEHAVIORS_LOG_CONFIGURATION, True
-                    )
-                    if log_configuration_declarations:
-                        log_to_directory = os.path.abspath(
-                            os.path.expanduser(
-                                os.path.expandvars(thisType.this_app.context.lookup(ContextPaths.OUTPUT_DIRECTORY))
-                            )
+                        log_configuration_declarations = thisType.this_app.context.lookup(
+                            ContextPaths.BEHAVIORS_LOG_CONFIGURATION, True
                         )
-                        if log_to_directory is not None:
-                            self._layer_configuration.record_configuration(log_to_directory)
+                        if log_configuration_declarations:
+                            # The output directory is optional, so it is looked up before it is expanded
+                            log_to_directory = thisType.this_app.context.lookup(ContextPaths.OUTPUT_DIRECTORY)
+                            if log_to_directory is not None:
+                                log_to_directory = os.path.abspath(
+                                    os.path.expanduser(
+                                        os.path.expandvars(log_to_directory)
+                                    )
+                                )
+                                self._layer_configuration.record_configuration(log_to_directory)
 
-                    self._layer_configuration.initialize_credentials()
+                        self._layer_configuration.initialize_credentials()
 
-                    if self._layer_configuration.landscape_info is not None:
-                        self._layer_configuration.attach_to_environment()
+                        # The environment hook of the coordinator couplings is not called here.  The
+                        # test sequencer calls it, once, for the couplings that it registers, after
+                        # their 'attach_to_framework' (see LandscapeTestJob.fire_attach_to_environment).
 
-                    self._landscape_configure_complete = True
+                        self._landscape_configure_complete = True
+                        configure_succeeded = True
 
-                    # Set the landscape_initialized even to allow other threads to use the APIs of the Landscape object
-                    self._configured_gate.set()
+                        # Set the landscape_initialized even to allow other threads to use the APIs of the Landscape object
+                        self._configured_gate.set()
+                finally:
+                    if not configure_succeeded:
+                        # No exception is handled here, the failure continues on to the caller.  The claim
+                        # on the configuration is given up so that a later call can try again, and the
+                        # threads that are waiting on this attempt are woken up rather than left waiting
+                        # forever on a gate that would never be set.
+                        failed_gate = thisType._configured_gate
+                        thisType._configured_gate = threading.Event()
+                        thisType.configuring_thread_id = None
+                        failed_gate.set()
             else:
+                waiting_gate = thisType._configured_gate
 
                 # Don't hold the landscape like while we wait for the
                 # landscape to be initialized
@@ -275,7 +307,14 @@ class Landscape:
                     # for the first calling thread to finish initializing the
                     # Landscape before we return and try to use the returned
                     # Landscape reference
-                    self._configured_gate.wait()
+                    waiting_gate.wait()
+
+                # If the attempt that we waited on failed, its gate was replaced.  This call then
+                # makes its own attempt, so that it either configures the landscape or raises.
+                retry_activation = thisType._configured_gate is not waiting_gate
+
+        if retry_activation:
+            self.activate_configuration(activation_params=activation_params)
 
         return
     
@@ -287,24 +326,38 @@ class Landscape:
         """
         thisType = type(self)
 
+        retry_activation = False
+
         with self.begin_locked_landscape_scope() as lkscope:
 
             if thisType._integration_gate is None:
                 thisType._integration_gate = threading.Event()
                 thisType._integration_gate.clear()
 
-                # We don't need to hold the landscape lock while initializing
-                # the Landscape because no threads calling the constructor can
-                # exit without the landscape initialization being finished.
-                with self.begin_unlocked_landscape_scope() as ulkscope:
+                integrate_succeeded = False
+                try:
+                    # We don't need to hold the landscape lock while initializing
+                    # the Landscape because no threads calling the constructor can
+                    # exit without the landscape initialization being finished.
+                    with self.begin_unlocked_landscape_scope() as ulkscope:
 
-                    self._layer_integration.initialize_landscape(activation_params)
+                        self._layer_integration.initialize_landscape(activation_params)
 
-                    self._landscape_integrate_complete = True
+                        self._landscape_integrate_complete = True
+                        integrate_succeeded = True
 
-                    self._integration_gate.set()
+                        self._integration_gate.set()
+                finally:
+                    if not integrate_succeeded:
+                        # No exception is handled here, the failure continues on to the caller.  The gate
+                        # is given up so that a later call can try again, and the threads that are waiting
+                        # on this attempt are woken up rather than left waiting forever.
+                        failed_gate = thisType._integration_gate
+                        thisType._integration_gate = None
+                        failed_gate.set()
 
             else:
+                waiting_gate = thisType._integration_gate
 
                 # Don't hold the landscape like while we wait for the
                 # landscape to be activated
@@ -315,7 +368,14 @@ class Landscape:
                     # wait for the first calling thread to finish activating the
                     # Landscape before we return allowing other use of the Landscape
                     # singleton
-                    self._integration_gate.wait()
+                    waiting_gate.wait()
+
+                # If the attempt that we waited on failed, its gate was given up.  This call then
+                # makes its own attempt, so that it either integrates the landscape or raises.
+                retry_activation = thisType._integration_gate is not waiting_gate
+
+        if retry_activation:
+            self.activate_integration(activation_params=activation_params)
 
         return
 
@@ -331,30 +391,45 @@ class Landscape:
 
         thisType = type(self)
 
+        retry_activation = False
+
         with self.begin_locked_landscape_scope() as lkscope:
 
             if thisType._operational_gate is None:
                 thisType._operational_gate = threading.Event()
                 thisType._operational_gate.clear()
 
-                # We don't need to hold the landscape lock while initializing
-                # the Landscape because no threads calling the constructor can
-                # exit without the landscape initialization being finished.
-                with self.begin_unlocked_landscape_scope() as ulkscope:
+                startup_succeeded = False
+                try:
+                    # We don't need to hold the landscape lock while initializing
+                    # the Landscape because no threads calling the constructor can
+                    # exit without the landscape initialization being finished.
+                    with self.begin_unlocked_landscape_scope() as ulkscope:
 
-                    # Activate the coordinators to have them enhance the devices and also
-                    # link up devices with dependent extensions
-                    self._layer_operational.activate_coordinators(activation_params)
+                        # Activate the coordinators to have them enhance the devices and also
+                        # link up devices with dependent extensions
+                        self._layer_operational.activate_coordinators(activation_params)
 
-                    self._layer_operational.overlay_toplogy(activation_params)
+                        self._layer_operational.overlay_toplogy(activation_params)
 
-                    self._layer_operational.validate_features(activation_params)
+                        self._layer_operational.validate_features(activation_params)
 
-                    self._layer_operational.validate_topology(activation_params)
+                        self._layer_operational.validate_topology(activation_params)
 
-                    self._operational_gate.set()
+                        startup_succeeded = True
+
+                        self._operational_gate.set()
+                finally:
+                    if not startup_succeeded:
+                        # No exception is handled here, the failure continues on to the caller.  The gate
+                        # is given up so that a later call can try again, and the threads that are waiting
+                        # on this attempt are woken up rather than left waiting forever.
+                        failed_gate = thisType._operational_gate
+                        thisType._operational_gate = None
+                        failed_gate.set()
 
             else:
+                waiting_gate = thisType._operational_gate
 
                 # Don't hold the landscape like while we wait for the
                 # landscape to be activated
@@ -365,7 +440,14 @@ class Landscape:
                     # wait for the first calling thread to finish activating the
                     # Landscape before we return allowing other use of the Landscape
                     # singleton
-                    self._operational_gate.wait()
+                    waiting_gate.wait()
+
+                # If the attempt that we waited on failed, its gate was given up.  This call then
+                # makes its own attempt, so that it either activates the landscape or raises.
+                retry_activation = thisType._operational_gate is not waiting_gate
+
+        if retry_activation:
+            self.activate_operations(activation_params=activation_params)
 
         return
 
