@@ -12,7 +12,7 @@ __credits__ = []
 
 
 import socket
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import weakref
 
 from ccai.errors.exceptions import ConfigurationError
@@ -23,8 +23,11 @@ from ccai.landscaping.extensions.control.controlextension import ControlExtensio
 from ccai.landscaping.extensions.control.dlipowercontrolextension import DliPowerControlExtension
 from ccai.interop.protocols.power.dlipower.dlipowerclient import DliPowerRestClient
 
-# The scheme used for a power switch whose service configuration does not have a 'scheme'
-DLI_DEFAULT_SCHEME = "http"
+# The scheme used for a power switch whose service configuration does not have a 'scheme'.  Power
+# switches are driven over HTTPS with a verified certificate by default (D2).  A switch that only has
+# HTTP enabled is declared with 'scheme: http', and one with a self-signed certificate with
+# 'verify_certificate: false'.
+DLI_DEFAULT_SCHEME = "https"
 
 # The port used for each scheme, when the service configuration does not have a 'port'
 DLI_DEFAULT_PORTS = {
@@ -81,6 +84,7 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
 
                 if credential:
                     scheme = self._get_service_scheme(svc.service_config)
+                    verify_certificate = self._get_service_verify_certificate(svc.service_config)
 
                     port = DLI_DEFAULT_PORTS[scheme]
                     if "port" in svc.service_config:
@@ -101,7 +105,8 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
                             client = self._cl_clients.get(host, None)
                             if client is None:
                                 # Create the shared client for this service and keep it referenced
-                                client = DliPowerRestClient(host, credential, port=port, scheme=scheme)
+                                client = DliPowerRestClient(host, credential, port=port, scheme=scheme,
+                                                            verify_certificate=verify_certificate)
                                 self._cl_clients[host] = client
 
                             ext = DliPowerControlExtension(client, outlet_idx - 1)
@@ -155,6 +160,9 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
 
             scheme = self._get_service_scheme(svc.service_config)
 
+            # Checked here too, so a bad item is reported when the landscape starts up.
+            self._get_service_verify_certificate(svc.service_config)
+
             port = DLI_DEFAULT_PORTS[scheme]
             if "port" in svc.service_config:
                 port = int(svc.service_config["port"])
@@ -176,7 +184,7 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
 
             :param service_config: The configuration dictionary of the power switch service.
 
-            :returns: The url scheme, 'http' when the configuration does not have a 'scheme'.
+            :returns: The url scheme, 'https' when the configuration does not have a 'scheme'.
 
             :raises ConfigurationError: When the 'scheme' is not one of 'http' or 'https'.
         """
@@ -192,3 +200,24 @@ class DliPowerCoordinator(ServiceCoordinatorBase):
 
         return scheme
 
+    def _get_service_verify_certificate(self, service_config: dict) -> Optional[bool]:
+        """
+            Gets the optional 'verify_certificate' item of the service configuration of a power switch.
+            The certificate of a switch that is driven over HTTPS is verified unless the item is 'false',
+            the explicit opt-out for a lab switch with a self-signed certificate.
+
+            :param service_config: The configuration dictionary of the power switch service.
+
+            :returns: The value of the item, or None when the configuration does not have one, in which case
+                      the REST client verifies the certificate.
+
+            :raises ConfigurationError: When the 'verify_certificate' is not a boolean.
+        """
+        verify_certificate = service_config.get("verify_certificate", None)
+
+        if verify_certificate is not None and not isinstance(verify_certificate, bool):
+            errmsg = "The 'verify_certificate' of a DLI power switch must be 'true' or 'false'. verify_certificate={}".format(
+                repr(verify_certificate))
+            raise ConfigurationError(errmsg)
+
+        return verify_certificate

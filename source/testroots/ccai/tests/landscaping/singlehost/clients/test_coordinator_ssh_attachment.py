@@ -544,3 +544,19 @@ def test_ssh_protocol_extension_forwards_the_host_key_options_to_the_ssh_agent()
 def test_pi_node_coupling_creates_the_pi_node_coordinator() -> None:
     verification.assert_true(PiNodeCoordinatorCoupling.COORDINATOR_TYPE is PiNodeCoordinator)
     return
+
+
+def test_ssh_protocol_extension_passes_run_cmd_stdin_through() -> None:
+    # The landscape's SSH extension does not override run_cmd or open_session, so the keyword-only
+    # 'stdin' of interop's SshAgent.run_cmd (and of the sessions it opens) reaches the exec channel.
+    import inspect
+
+    from ccai.landscaping.extensions.protocol.sshprotocolextension import SshProtocolExtension
+
+    verification.assert_true(SshProtocolExtension.run_cmd is SshAgent.run_cmd)
+    verification.assert_true(SshProtocolExtension.open_session is SshAgent.open_session)
+
+    stdin_param = inspect.signature(SshProtocolExtension.run_cmd).parameters["stdin"]
+    verification.assert_equal(stdin_param.kind, inspect.Parameter.KEYWORD_ONLY)
+    verification.assert_equal(stdin_param.default, None)
+    return

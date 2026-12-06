@@ -474,7 +474,12 @@ infrastructure:
 #### Power switches
 - Power switches are services: they are declared under `infrastructure.services` only (a DLI switch
   is `serviceType: network/power/dli-power` with its `host`, `name` and a `basic` credential, and the
-  optional `scheme` and `port`).
+  optional `scheme`, `port` and `verify_certificate`).
+- A DLI switch is driven over HTTPS with a verified certificate by default. `scheme` is `https`
+  (default) or `http`, anything else is a `ConfigurationError`; `port` defaults to 443 for https and
+  80 for http. `verify_certificate: false` is the explicit opt-out for a switch with a self-signed
+  certificate (a value that is not a boolean is a `ConfigurationError`). A switch that only has HTTP
+  enabled is declared with `scheme: http`.
 - A device names the switch and the outlet (1-8, as labeled on the unit) that powers it in its
   `features.power` item (`server` is the host of the switch).
 - An `apod.power` section is not supported: the landscape validation rejects it with a

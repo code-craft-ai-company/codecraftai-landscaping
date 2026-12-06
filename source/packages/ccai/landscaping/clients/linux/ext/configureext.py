@@ -142,7 +142,8 @@ class ConfigureExt:
             Enables passwordless sudo for a given user on the remote machine.
 
             :param sudo_username: User name that should be granted sudo access.
-            :param sudo_password: Password for the sudo user.
+            :param sudo_password: Password for the sudo user.  It is written to the standard input of each
+                                  ``sudo -S`` command and is never part of a command line.
             :param basis_session: Optional session to base operations on.
         """
         
@@ -160,40 +161,42 @@ class ConfigureExt:
 
         user_cfg_file = sudo_config_file_for_user(sudo_username)
 
+        # Every 'sudo' reads the password from the standard input of its command, which the SSH
+        # layer writes to the exec channel, so the password is never part of a command line, the
+        # remote process list, the command logging or an error report.  "-p ''" keeps the password
+        # prompt out of stderr.
+        sudo_stdin = sudo_password + "\n"
+
         with client.ssh.open_session(basis_session=basis_session) as session:
 
             inner_cmd = f"[[ -f {shlex.quote(user_cfg_file)} ]] && echo 0 || echo 1"
-            sudo_file_exists_cmd = f"printf '%s\\n' {shlex.quote(sudo_password)} | sudo -S bash -c {shlex.quote(inner_cmd)}"
-            status, stdout, stderr = session.run_cmd(sudo_file_exists_cmd)
+            sudo_file_exists_cmd = f"sudo -S -p '' bash -c {shlex.quote(inner_cmd)}"
+            status, stdout, stderr = session.run_cmd(sudo_file_exists_cmd, stdin=sudo_stdin)
             if status != 0:
                 # The check itself failed, for example when 'sudo' rejected the password, so there
-                # is no answer to parse.  Redact the sudo password before it reaches the exception
-                # text / logs.
-                redacted_cmd = sudo_file_exists_cmd.replace(shlex.quote(sudo_password), "'***'")
+                # is no answer to parse.
                 errmsg = format_command_result(f"Error while checking for the sudo config of user `{sudo_username}`.",
-                                            redacted_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                                            sudo_file_exists_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                 raise CommandError(errmsg, status, stdout, stderr)
 
             if stdout.strip() == "1":
 
-                sudo_grp_cmd = f"printf '%s\\n' {shlex.quote(sudo_password)} | sudo -S usermod -aG sudo {shlex.quote(sudo_username)}"
-                status, stdout, stderr = session.run_cmd(sudo_grp_cmd)
+                sudo_grp_cmd = f"sudo -S -p '' usermod -aG sudo {shlex.quote(sudo_username)}"
+                status, stdout, stderr = session.run_cmd(sudo_grp_cmd, stdin=sudo_stdin)
                 if status != 0:
-                    # Redact the sudo password before it reaches the exception text / logs.
-                    redacted_cmd = sudo_grp_cmd.replace(shlex.quote(sudo_password), "'***'")
                     errmsg = format_command_result(f"Error while attempting to add `{sudo_username}` to the 'sudo' user group.",
-                                                redacted_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                                                sudo_grp_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                     raise CommandError(errmsg, status, stdout, stderr)
 
+                # 'visudo' reads the rule from the pipe inside of the 'bash -c' command, and 'sudo' reads
+                # only the password line from the standard input of the command.
                 sudo_line = f"{sudo_username} ALL=(ALL) NOPASSWD: ALL"
                 inner_cfg_cmd = f"printf '%s\\n' {shlex.quote(sudo_line)} | EDITOR='tee -a' visudo -f {shlex.quote(user_cfg_file)}"
-                sudo_user_cfg_cmd =  f"printf '%s\\n' {shlex.quote(sudo_password)} | sudo -S bash -c {shlex.quote(inner_cfg_cmd)}"
-                status, stdout, stderr = session.run_cmd(sudo_user_cfg_cmd)
+                sudo_user_cfg_cmd = f"sudo -S -p '' bash -c {shlex.quote(inner_cfg_cmd)}"
+                status, stdout, stderr = session.run_cmd(sudo_user_cfg_cmd, stdin=sudo_stdin)
                 if status != 0:
-                    # Redact the sudo password before it reaches the exception text / logs.
-                    redacted_cmd = sudo_user_cfg_cmd.replace(shlex.quote(sudo_password), "'***'")
                     errmsg = format_command_result(f"Error while installing sudo config for user `{sudo_username}`.",
-                                                redacted_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                                                sudo_user_cfg_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                     raise CommandError(errmsg, status, stdout, stderr)
         
         return
