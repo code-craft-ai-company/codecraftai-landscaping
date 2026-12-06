@@ -273,6 +273,43 @@ class CoordinatorBase:
     def create_landscape_device(self, landscape, device_info): # Device creation
 ```
 
+#### Connectivity results: failed vs not found
+`establish_connectivity` returns one result entry per device. The shared check in
+`LandscapeOperationalLayer.establish_connectivity` reads them as follows:
+
+- `(host, ipaddr, status, stdout, stderr, exc)`: the device was found or contacted. The entry is a
+  failure when `exc` is set, `status` is `False` or `status` is non-zero. Failures raise a
+  `RuntimeError` (the device exists but does not work).
+- `DeviceNotFoundResult(host, ipaddr=None, detail=None)` (from `ccai.landscaping.coordinatorbase`):
+  the configuration declares the device and the coordinator positively determined that it is not there
+  (for example, discovery did not find the declared device). Not-found devices raise a
+  `ConfigurationError` that names the device and the coordinator and says that the configuration declares
+  a device that was not found. The coordinator also lists the device in its `missing_devices`.
+- When both occur, the `ConfigurationError` is raised and its message lists both.
+- With `allow_missing_devices` in the activation parameters, both are logged as errors instead of raised.
+- A device that cannot be reached (such as an SSH host that does not answer) is a failure, not a
+  "not found", unless the coordinator can positively tell that it is not there. Existing coordinators
+  that return only 6-tuples keep working unchanged.
+
+#### Discovered devices
+A coordinator that discovers devices the configuration does not declare adds them with:
+
+```python
+lscape.layer_integration.register_discovered_device(coordinator, friendly_id, device)
+```
+
+- Honoured only when the activation parameters set `allow_unknown_devices`; otherwise `SemanticError`.
+- Adds the device to the integrated devices (and its device group), so `get_devices` and the filters see
+  it, and, once the operational pools exist, to the operational device pool (`available_devices`), so it
+  can be checked out.
+- Thread safe (holds the landscape lock). Registering the same device object again does nothing; a
+  different device with the same `friendly_id.identity` raises `ConfigurationError`.
+- Called from the coordinator's `activate`/`establish_connectivity` or later (presence notifications),
+  never from `create_landscape_device`.
+- A coupling whose coordinator discovers devices sets `discovers_unknown_devices = True`; with
+  `allow_unknown_devices` its coordinator is created even when no device of its type is declared
+  (discovery mode). The coupling must still register its integration dependency.
+
 ### 4. Extension Pattern
 Devices can be enhanced with protocol-specific extensions using weak references:
 
@@ -361,6 +398,9 @@ class FriendlyIdentifier:
 2. Implement coordinator class inheriting from `CoordinatorBase` or specialized base
 3. Create coordinator coupling for integration with proper integration keys
 4. Register factory for automatic discovery using `@testbase.register.integration_factory()`
+5. Report declared devices that are not there as `DeviceNotFoundResult` entries from `establish_connectivity`,
+   and add devices discovered at run time with `LandscapeIntegrationLayer.register_discovered_device`
+   (see "Connectivity results: failed vs not found" and "Discovered devices" above)
 
 ### Adding New Protocols
 1. Create protocol extension inheriting from `ProtocolExtension`

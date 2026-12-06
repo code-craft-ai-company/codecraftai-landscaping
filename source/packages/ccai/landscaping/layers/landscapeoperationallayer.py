@@ -16,11 +16,12 @@ from typing import Any, Dict, List, Optional, Union, TYPE_CHECKING
 import os
 
 from ccai.errors.xtraceback import format_exception
-from ccai.errors.exceptions import CheckinError, CheckoutError
+from ccai.errors.exceptions import CheckinError, CheckoutError, ConfigurationError
 
 from ccai.interfaces.iexcludefilter import IExcludeFilter
 from ccai.interfaces.iincludefilter import IIncludeFilter
 
+from ccai.landscaping.coordinatorbase import DeviceNotFoundResult
 from ccai.landscaping.layers.landscapinglayerbase import LandscapingLayerBase
 from ccai.landscaping.layers.landscapeintegrationlayer import LandscapeIntegrationLayer
 from ccai.landscaping.extensions.control.controlextension import ControlExtension
@@ -60,6 +61,10 @@ class LandscapeOperationalLayer(LandscapingLayerBase):
 
         self._operational_controlpoint_pool: Dict[str, ControlExtension] = {}
         self._operational_controlpoint_outstanding: Dict[str, ControlExtension] = {}
+
+        # Set once the operational pools were filled from the integration layer, a device that a
+        # coordinator discovers after that is added to the device pool when it is registered
+        self._operational_pools_initialized = False
 
         return
 
@@ -258,6 +263,27 @@ class LandscapeOperationalLayer(LandscapingLayerBase):
 
         return
 
+    def checkin_discovered_device(self, identity: str, device: LandscapeDevice):
+        """
+            Adds a device that a coordinator discovered at run time to the operational device pool, so
+            that it is available for checkout.  Called by
+            :meth:`LandscapeIntegrationLayer.register_discovered_device` while it holds the landscape
+            lock; coordinators call that method, not this one.  Before the operational pools are
+            initialized nothing is done here, because the pools are then filled from the integrated
+            devices, which already include the device.
+
+            :param identity: The identity that the device is registered under.
+            :param device: The discovered device.
+        """
+
+        lscape = self.landscape
+        with lscape.begin_locked_landscape_scope() as locked:
+            if self._operational_pools_initialized:
+                if identity not in self._operational_device_pool and identity not in self._operational_device_outstanding:
+                    self._operational_device_pool[identity] = device
+
+        return
+
     def checkout_cluster(self, cluster: LandscapeDeviceCluster):
         """
             Checkout clusters and associated devices from the operational pool.
@@ -386,92 +412,81 @@ class LandscapeOperationalLayer(LandscapingLayerBase):
 
     def establish_connectivity(self, activation_params: LandscapeActivationParams):
         """
-            Establishes connectivity for all device coordinators.
+            Establishes connectivity for all device coordinators.  Each coordinator returns one
+            result entry per device (see :meth:`CoordinatorBase.establish_connectivity`):
+
+            * ``(host, ipaddr, status, stdout, stderr, exc)``: the device was found or contacted; the
+              entry is a failure when it has an exception, a ``False`` status or a non-zero status.
+            * :class:`DeviceNotFoundResult`: the configuration declares the device and the coordinator
+              positively determined that it is not there.
 
             :param activation_params: Activation parameters used during initialization.
+
+            :raises ConfigurationError: When a declared device was not found, the configuration declares
+                                        a device that does not exist.  The message lists the devices that
+                                        were not found and also the devices that failed, if any.
+            :raises RuntimeError: When devices failed and no declared device was missing.
+
+            With ``allow_missing_devices`` set in the activation parameters, the devices that were not
+            found and the devices that failed are logged as errors instead of raised.
         """
         lscape = self.landscape
 
         layer_integ = lscape.layer_integration
 
+        not_found = []
         failures = []
 
-        coordinators_for_services = layer_integ.coordinators_for_services
-        for coord in coordinators_for_services.values():
-            results = coord.establish_connectivity(activation_params)
-            for item in results:
-                host, ipaddr, status, stdout, stderr, exc = item
-                if exc is not None:
-                    failures.append(item)
-                elif status is not None:
-                    if isinstance(status, bool):
-                        if not status:
-                            failures.append(item)
-                    elif status != 0:
-                        failures.append(item)
+        # Each table is read when its turn comes, in the order services, power, serial, devices
+        coordinator_table_names = [
+            "coordinators_for_services",
+            "coordinators_for_power",
+            "coordinators_for_serial",
+            "coordinators_for_devices"
+        ]
 
-        coordinators_for_power = layer_integ.coordinators_for_power
-        for coord in coordinators_for_power.values():
-            results = coord.establish_connectivity(activation_params)
-            for item in results:
-                host, ipaddr, status, stdout, stderr, exc = item
-                if exc is not None:
-                    failures.append(item)
-                elif status is not None:
-                    if isinstance(status, bool):
-                        if not status:
-                            failures.append(item)
-                    elif status != 0:
-                        failures.append(item)
+        for table_name in coordinator_table_names:
+            coord_table = getattr(layer_integ, table_name)
+            for coord_key, coord in coord_table.items():
+                results = coord.establish_connectivity(activation_params)
+                self._classify_connectivity_results(coord_key, coord, results, not_found, failures)
 
-        coordinators_for_serial = layer_integ.coordinators_for_serial
-        for coord in coordinators_for_serial.values():
-            results = coord.establish_connectivity(activation_params)
-            for item in results:
-                host, ipaddr, status, stdout, stderr, exc = item
-                if exc is not None:
-                    failures.append(item)
-                elif status is not None:
-                    if isinstance(status, bool):
-                        if not status:
-                            failures.append(item)
-                    elif status != 0:
-                        failures.append(item)
+        if len(not_found) > 0 or len(failures) > 0:
+            errmsg_lines = []
 
-        coordinators_for_devices = layer_integ.coordinators_for_devices
-        for coord in coordinators_for_devices.values():
-            results = coord.establish_connectivity(activation_params)
-            for item in results:
-                host, ipaddr, status, stdout, stderr, exc = item
-                if exc is not None:
-                    failures.append(item)
-                elif status is not None:
-                    if isinstance(status, bool):
-                        if not status:
-                            failures.append(item)
-                    elif status != 0:
-                        failures.append(item)
+            if len(not_found) > 0:
+                errmsg_lines.extend([
+                    "The landscape configuration declares devices that were not found while establishing connectivity.",
+                    "Correct the declarations, or activate with 'allow_missing_devices'.",
+                    "NOT FOUND:"
+                ])
+                for coord_key, coord, item in not_found:
+                    coord_desc = "{} ({})".format(coord_key, type(coord).__name__)
+                    errmsg_lines.append(f"    Device: {item.host} IP: {item.ipaddr} Coordinator: {coord_desc} Detail: {item.detail}")
+            else:
+                errmsg_lines.append("Errors encountered while establishing connectivity with the landscape.")
 
-        if len(failures) > 0:
-            errmsg_lines = [
-                "Errors encountered while establishing connectivity with the landscape.",
-                "FAILURES:"
-            ]
+            if len(failures) > 0:
+                errmsg_lines.append("FAILURES:")
 
-            for item in failures:
-                host, ipaddr, status, stdout, stderr, exc = item
-                if exc is not None:
-                    errmsg_lines.append(f"    Host: {host} IP: {ipaddr} Exception: {exc}")
-                else:
-                    errmsg_lines.append(f"    Host: {host} IP: {ipaddr} Status: {status} Stderr: {stderr}")
+                for item in failures:
+                    host, ipaddr, status, stdout, stderr, exc = item
+                    if exc is not None:
+                        errmsg_lines.append(f"    Host: {host} IP: {ipaddr} Exception: {exc}")
+                    else:
+                        errmsg_lines.append(f"    Host: {host} IP: {ipaddr} Status: {status} Stderr: {stderr}")
 
             errmsg = os.linesep.join(errmsg_lines)
 
-            # If we are not allowing missing devices, then raise a RuntimeError
-            if not activation_params.allow_missing_devices:
-                raise RuntimeError(errmsg)
-            else:
+            # A declared device that was not found means the configuration is wrong, which is a
+            # ConfigurationError, a device that was found but failed is a RuntimeError.  Both are
+            # logged instead when missing devices are allowed.
+            if activation_params.allow_missing_devices:
                 self.logger.error(errmsg)
+            elif len(not_found) > 0:
+                raise ConfigurationError(errmsg)
+            else:
+                raise RuntimeError(errmsg)
 
         return
     
@@ -574,6 +589,36 @@ class LandscapeOperationalLayer(LandscapingLayerBase):
 
         return
 
+    def _classify_connectivity_results(self, coord_key: str, coord: Any, results: List[Any],
+                                       not_found: List[tuple], failures: List[tuple]):
+        """
+            Sorts the connectivity results of a coordinator into the devices that were not found and
+            the devices that failed.
+
+            :param coord_key: The integration key of the coordinator in the coordinator table.
+            :param coord: The coordinator that returned the results.
+            :param results: The result entries returned by the coordinator's ``establish_connectivity``.
+            :param not_found: The list that the ``(coord_key, coord, DeviceNotFoundResult)`` entries are
+                              appended to.
+            :param failures: The list that the failed ``(host, ipaddr, status, stdout, stderr, exc)``
+                             entries are appended to.
+        """
+        for item in results:
+            if isinstance(item, DeviceNotFoundResult):
+                not_found.append((coord_key, coord, item))
+            else:
+                host, ipaddr, status, stdout, stderr, exc = item
+                if exc is not None:
+                    failures.append(item)
+                elif status is not None:
+                    if isinstance(status, bool):
+                        if not status:
+                            failures.append(item)
+                    elif status != 0:
+                        failures.append(item)
+
+        return
+
     def _create_clusters(self, integ_layer: LandscapeIntegrationLayer, topology_info: Dict[str, Any]):
         """
             Creates operational clusters from topology configuration.
@@ -638,7 +683,12 @@ class LandscapeOperationalLayer(LandscapingLayerBase):
         lscape = self.landscape
         integ_layer = lscape.layer_integration
 
-        self._operational_device_pool = integ_layer.integrated_devices.copy()
+        # The pool is filled and marked as initialized under the landscape lock, so that a device
+        # registered by a coordinator at the same time either is in the integrated devices that are
+        # copied here or is added to the pool by its registration
+        with lscape.begin_locked_landscape_scope() as locked:
+            self._operational_device_pool = integ_layer.integrated_devices.copy()
+            self._operational_pools_initialized = True
 
         self._operational_controlpoint_pool = {}
 

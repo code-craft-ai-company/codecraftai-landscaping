@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 import os
 
-from ccai.errors.exceptions import ConfigurationError
+from ccai.errors.exceptions import ConfigurationError, SemanticError
 
 from ccai.interfaces.iexcludefilter import IExcludeFilter
 from ccai.interfaces.iincludefilter import IIncludeFilter
@@ -83,6 +83,10 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
         self._coordinators_for_services = {}
 
         self._serial_request_count = 0
+
+        # Set from the activation parameters by 'initialize_landscape', a coordinator can only register
+        # the devices that it discovers when the activation allows unknown devices
+        self._allow_unknown_devices = False
         return
     
     @property
@@ -315,6 +319,8 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
         devices = None
         with lscape.begin_locked_landscape_scope() as locked:
 
+            self._allow_unknown_devices = activation_params.allow_unknown_devices
+
             layer_config = lscape.layer_configuration
 
             if layer_config.landscape_info is not None:
@@ -370,6 +376,72 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
             self._devices_by_ext_type[ext_type] = ext_for_type_table
         
         ext_for_type_table[device.identity] = device
+
+        return
+
+    def register_discovered_device(self, coordinator: CoordinatorBase, friendly_id: FriendlyIdentifier, device: LandscapeDevice):
+        """
+            Called by a coordinator to add a device that it discovered at run time, a device that the
+            landscape configuration does not declare.  The device is added to the integrated devices
+            (and to the device group of its ``group``, if it has one), so :meth:`get_devices` and the
+            filters see it, and, once the operational layer has initialized its pools, to the operational
+            device pool, so it is in ``available_devices`` and can be checked out.
+
+            The call is thread safe, it holds the landscape lock.  It is honoured only when the
+            activation parameters set ``allow_unknown_devices``.  Registering the same device object
+            again does nothing.  Coordinators call it once the landscape is integrated, from their
+            ``activate`` or ``establish_connectivity`` or later (for example, from a presence
+            notification), not from ``create_landscape_device``.
+
+            :param coordinator: The coordinator that discovered the device and that manages it.
+            :param friendly_id: The friendly identifier of the device; the device is registered under
+                                its ``identity``.
+            :param device: The discovered device.
+
+            :raises SemanticError: When the activation parameters do not set ``allow_unknown_devices``.
+            :raises ConfigurationError: When a different device is already integrated under the same
+                                        identity.
+        """
+        lscape = self.landscape
+
+        with lscape.begin_locked_landscape_scope() as locked:
+
+            identity = friendly_id.identity
+            coord_desc = type(coordinator).__name__
+
+            if not self._allow_unknown_devices:
+                errmsg = "The coordinator '{}' cannot register the discovered device '{}', registering " \
+                    "discovered devices needs 'allow_unknown_devices' in the activation parameters.".format(
+                        coord_desc, identity)
+                raise SemanticError(errmsg)
+
+            if identity in self._integrated_devices:
+                existing = self._integrated_devices[identity]
+                if existing is device:
+                    return
+
+                errmsg_lines = [
+                    "The coordinator '{}' registered a discovered device with the identity '{}', which is already used by another device.".format(
+                        coord_desc, identity),
+                    "    REGISTERED: {}".format(repr(device)),
+                    "    EXISTING: {}".format(repr(existing))
+                ]
+                errmsg = os.linesep.join(errmsg_lines)
+                raise ConfigurationError(errmsg)
+
+            self._integrated_devices[identity] = device
+
+            group_name = device.group
+            if group_name != "":
+                if group_name in self._integrated_device_groups:
+                    self._integrated_device_groups[group_name].items.append(device)
+                else:
+                    self._integrated_device_groups[group_name] = LandscapeDeviceGroup(group_name, [device])
+
+            lscape.layer_operational.checkin_discovered_device(identity, device)
+
+            self.logger.info("LandscapeIntegrationLayer: The coordinator '{}' registered the discovered device '{}'.".format(
+                coord_desc, identity))
 
         return
 
@@ -434,7 +506,9 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
 
             :param layer_config: The configuration layer containing device info.
             :param activation_params: Activation parameters, 'require_all_declarations' decides if a
-                                      declaration without a registered coupling is an error.
+                                      declaration without a registered coupling is an error, and with
+                                      'allow_unknown_devices' a coupling that sets 'discovers_unknown_devices'
+                                      gets its coordinator even when no device of its type is declared.
 
             :returns: Mapping of device identity to landscape device instance.
             :rtype: Dict[FriendlyIdentifier, LandscapeDevice]
@@ -477,6 +551,23 @@ class LandscapeIntegrationLayer(LandscapingLayerBase):
                     unrecognized_device_configs.append(dev_config_info)
 
         self._report_unrecognized_configs("devices", "deviceType", unrecognized_device_configs, activation_params)
+
+        # In discovery mode a coupling whose coordinator discovers unknown devices gets its coordinator
+        # even when the configuration declares no device of its type, the coordinator then registers
+        # the devices that it discovers with 'register_discovered_device'
+        if activation_params.allow_unknown_devices:
+            lscape = self.landscape
+
+            for dev_integ_key, coord_coupling in requested_coupling_table.items():
+                if not getattr(coord_coupling, "discovers_unknown_devices", False):
+                    continue
+
+                if not dev_integ_key.startswith("apod:") or ":deviceType:" not in dev_integ_key:
+                    continue
+
+                if dev_integ_key not in self._coordinators_for_devices:
+                    coordinator = coord_coupling.create_coordinator(lscape)
+                    self._coordinators_for_devices[dev_integ_key] = coordinator
 
         return devices
 

@@ -24,6 +24,19 @@ class LandscapeActivationParams(SimpleNamespace):
         landscape whose type has no registered coordinator coupling fails the integration with a
         :class:`ConfigurationError` that lists the declarations.  The default, ``False``, logs a
         warning and skips them, because a run only registers the couplings that its tests use.
+
+        ``allow_missing_devices``: when ``True``, the devices that fail while connectivity is
+        established, and the declared devices that a coordinator reports as not found, are logged as
+        errors.  The default, ``False``, raises a :class:`ConfigurationError` for a declared device
+        that was not found (the configuration is wrong) and a ``RuntimeError`` for a device that
+        failed; when both occur the :class:`ConfigurationError` is raised and lists both.
+
+        ``allow_unknown_devices``: when ``True``, coordinators may add the devices that they discover
+        at run time, devices the configuration does not declare, with
+        :meth:`LandscapeIntegrationLayer.register_discovered_device`; a coupling that sets
+        ``discovers_unknown_devices`` gets its coordinator even when no device of its type is declared
+        (discovery mode).  The default, ``False``, rejects such a registration with a
+        :class:`SemanticError`.
     """
 
     require_all_declarations: bool=False
