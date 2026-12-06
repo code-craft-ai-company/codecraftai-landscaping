@@ -13,8 +13,6 @@ __credits__ = []
 
 from typing import TYPE_CHECKING
 
-import shlex
-
 from ccai.credentials.basiccredential import BasicCredential
 from ccai.errors.exceptions import CommandError
 from ccai.interop.interfaces.isystemcontext import ISystemContext
@@ -87,30 +85,46 @@ class LinuxClient(ClientBase):
 
     def open_sudo_ssh_session(self, credential: BasicCredential) -> SshSession:
         """
-            Opens an SSH session with sudo privileges authenticated.
+            Opens an SSH session and authenticates ``sudo`` in it with ``sudo -S -v``.
+
+            The password is written to the standard input of the command over the SSH exec channel, it is
+            never part of the command line, so it does not show in the remote process list or in the
+            command logging.  The session is returned open (it has been entered); the caller closes it
+            with :meth:`SshSession.close` and does not enter it again with a ``with`` statement.
+
+            ``sudo`` caches the credential per terminal (or parent process when there is none), and every
+            ``run_cmd`` of a non-interactive session is a new shell on a new exec channel, so commands run
+            later in the session may still ask for the password.  Pass the password on ``stdin`` to each
+            ``sudo -S`` command that needs it.
 
             :param credential: The credential to use for sudo authentication.
+
+            :returns: The open :class:`SshSession`.
+
+            :raises CommandError: When ``sudo`` does not accept the password.
         """
 
         session = self.ssh.open_session()
 
-        try:
-            password = credential.password
-            
-            # Use shlex.quote to prevent command injection
-            quoted_password = shlex.quote(password)
+        # The session has to be entered before it can run a command, it connects in '__enter__'.
+        session.__enter__()
 
-            # sudo -v updates the user's cached credentials.
-            # We quote the password to handle spaces and special characters.
-            cmd = f"printf '%s\\n' {quoted_password} | sudo -S -v"
-            status, stdout, stderr = session.run_cmd(cmd)
+        authenticated = False
+        try:
+            # '-S' reads the password from stdin and "-p ''" keeps the password prompt out of stderr.
+            # 'sudo -v' updates the user's cached credentials.
+            cmd = "sudo -S -p '' -v"
+            status, stdout, stderr = session.run_cmd(cmd, stdin=credential.password + "\n")
 
             if status != 0:
-                errmsg = f"Failed to authenticate sudo session."
+                errmsg = f"Failed to authenticate sudo session. command={cmd}"
                 raise CommandError(errmsg, status, stdout, stderr)
 
-        except Exception:
-            session.close()
-            raise
+            authenticated = True
+        finally:
+            # No exception is handled here; the session is closed when anything failed, and the
+            # exception, whatever its type, propagates.
+            if not authenticated:
+                session.close()
 
         return session

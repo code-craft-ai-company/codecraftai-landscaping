@@ -9,7 +9,9 @@
       * the REST client of a switch stays alive for as long as the coordinator does,
         the control extensions only hold a weak reference to it;
       * the outlets are numbered 1 to 8 in the landscape and 0 to 7 by the REST api;
-      * the url scheme of a switch is read from its service configuration.
+      * the url scheme of a switch is read from its service configuration, https by default;
+      * the certificate of a switch is verified unless its service configuration opts out
+        with 'verify_certificate: false'.
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -140,13 +142,71 @@ def test_landscape_outlet_numbers_map_to_the_zero_based_rest_index() -> None:
     return
 
 
-def test_the_scheme_defaults_to_http_on_port_80() -> None:
+def test_the_scheme_defaults_to_https_on_port_443() -> None:
     coordinator = _build_coordinator([_PowerSwitchService("pdu-1")])
 
     extensions = _extensions_by_key(coordinator.get_control_extensions())
 
     client = extensions["power: outlet=1 server='pdu-1'"].client
+    verification.assert_true(client._host_url.startswith("https://pdu-1:443"))
+    return
+
+
+def test_the_certificate_is_verified_by_default() -> None:
+    coordinator = _build_coordinator([_PowerSwitchService("pdu-1")])
+
+    extensions = _extensions_by_key(coordinator.get_control_extensions())
+
+    client = extensions["power: outlet=1 server='pdu-1'"].client
+    verification.assert_equal(client._verify_certificate, True)
+    return
+
+
+def test_verify_certificate_false_is_passed_to_the_rest_client() -> None:
+    coordinator = _build_coordinator([_PowerSwitchService("pdu-1", service_config={"verify_certificate": False})])
+
+    extensions = _extensions_by_key(coordinator.get_control_extensions())
+
+    client = extensions["power: outlet=1 server='pdu-1'"].client
+    verification.assert_true(client._host_url.startswith("https://pdu-1:443"))
+    verification.assert_equal(client._verify_certificate, False)
+    return
+
+
+def test_a_verify_certificate_that_is_not_a_boolean_is_a_configuration_error() -> None:
+    coordinator = _build_coordinator([_PowerSwitchService("pdu-1", service_config={"verify_certificate": "no"})])
+
+    raised = None
+    try:
+        coordinator.get_control_extensions()
+    except ConfigurationError as xcpt:
+        raised = xcpt
+
+    verification.assert_true(raised is not None)
+    verification.assert_true("verify_certificate" in str(raised))
+    return
+
+
+def test_scheme_http_is_the_explicit_opt_out_on_port_80() -> None:
+    coordinator = _build_coordinator([_PowerSwitchService("pdu-1", service_config={"scheme": "http"})])
+
+    extensions = _extensions_by_key(coordinator.get_control_extensions())
+
+    client = extensions["power: outlet=1 server='pdu-1'"].client
     verification.assert_true(client._host_url.startswith("http://pdu-1:80"))
+    return
+
+
+def test_establish_connectivity_rejects_a_bad_verify_certificate() -> None:
+    coordinator = _build_coordinator([_PowerSwitchService("pdu-1", service_config={"verify_certificate": "false"})])
+
+    raised = None
+    try:
+        coordinator.establish_connectivity(None)
+    except ConfigurationError as xcpt:
+        raised = xcpt
+
+    verification.assert_true(raised is not None)
     return
 
 

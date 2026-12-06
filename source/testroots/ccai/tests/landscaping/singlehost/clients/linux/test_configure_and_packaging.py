@@ -6,8 +6,8 @@
 
       * ``install_systemd_service`` stages the files that are installed with ``sudo`` in a
         private folder with an unpredictable name, and removes the folder afterwards;
-      * ``enable_no_password_sudo`` checks the status of its first command, and requires a
-        password for an explicit user;
+      * ``enable_no_password_sudo`` checks the status of its first command, requires a
+        password for an explicit user, and passes the password to ``sudo -S`` on stdin;
       * the sudoers drop-in file of a user has a name that ``sudo`` does not skip;
       * ``deploy_zip_package_via_ssh`` quotes every remote path and only expands a leading ``~``;
       * ``create_zip_package`` excludes directories and files by their exact name.
@@ -48,6 +48,7 @@ class _RecordingSession:
                                    of the commands that contain the text.
         """
         self.commands: List[str] = []
+        self.stdins: List[Optional[str]] = []
         self.pushes: List[Tuple[str, str]] = []
         self._canned_results = canned_results if canned_results is not None else []
         return
@@ -77,6 +78,7 @@ class _RecordingSession:
             :returns: A tuple of the status, the stdout and the stderr of the command.
         """
         self.commands.append(command)
+        self.stdins.append(kwargs.get("stdin", None))
 
         result = (0, "", "")
         for text, canned in self._canned_results:
@@ -284,6 +286,39 @@ def test_enable_no_password_sudo_does_nothing_when_the_config_exists() -> None:
     config_ext.enable_no_password_sudo(sudo_username="tester", sudo_password=SUDO_PASSWORD)
 
     verification.assert_equal(len(session.commands), 1)
+    return
+
+
+def test_enable_no_password_sudo_passes_the_password_on_stdin() -> None:
+    session = _RecordingSession(canned_results=[("echo 0 || echo 1", (0, "1\n", ""))])
+    client = _FakeClient(session)
+    config_ext = ConfigureExt(client)
+
+    config_ext.enable_no_password_sudo(sudo_username="tester", sudo_password=SUDO_PASSWORD)
+
+    verification.assert_equal(len(session.commands), 3)
+    for command, stdin in zip(session.commands, session.stdins):
+        verification.assert_true(command.startswith("sudo -S -p '' "))
+        verification.assert_true(SUDO_PASSWORD not in command)
+        verification.assert_equal(stdin, SUDO_PASSWORD + "\n")
+    return
+
+
+def test_enable_no_password_sudo_failure_reports_no_password() -> None:
+    session = _RecordingSession(canned_results=[("echo 0 || echo 1", (0, "1\n", "")),
+                                                ("visudo", (1, "", "visudo: parse error"))])
+    client = _FakeClient(session)
+    config_ext = ConfigureExt(client)
+
+    raised = None
+    try:
+        config_ext.enable_no_password_sudo(sudo_username="tester", sudo_password=SUDO_PASSWORD)
+    except CommandError as xcpt:
+        raised = xcpt
+
+    verification.assert_true(raised is not None)
+    verification.assert_true("visudo" in str(raised))
+    verification.assert_true(SUDO_PASSWORD not in str(raised))
     return
 
 

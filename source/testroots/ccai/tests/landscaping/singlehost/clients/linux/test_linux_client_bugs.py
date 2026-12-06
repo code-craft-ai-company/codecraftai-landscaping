@@ -1,5 +1,6 @@
 
 import posixpath
+import re
 import shlex
 
 from ccai.errors.exceptions import CommandError, SemanticError
@@ -58,43 +59,28 @@ def test_bug_cifs_mount_arguments():
 
 def test_bug_cifs_mount_options_inclusion():
     """
-    Regression test ensuring cifs_mount includes the constructed options in the mount command.  The option
-    values are not wrapped in double quotes: the whole argument is already shell-quoted and mount.cifs does
-    not strip quotes, so quote characters would become part of the credentials.
+    Regression test ensuring cifs_mount passes the credentials to mount.cifs.  They go into a credentials
+    file, written over stdin, that the mount command names with ``-o credentials=<file>``; the option values
+    are not wrapped in double quotes, mount.cifs does not strip quotes.
     """
-    mock_client = LocalMagicMock()
-    mock_client.ipaddr = "1.2.3.4"
-
-    mock_session = LocalMagicMock()
-    mock_session.run_cmd.return_value = (0, "stdout", "stderr")
-    mock_session.directory_exists.return_value = True
-
-    mock_sysctx = LocalMagicMock()
-    mock_sysctx.open_session.return_value = mock_session
-    mock_client.get_default_system_context.return_value = mock_sysctx
-
-    cmd_ext = CommandsExt(mock_client)
+    cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", "")] * 5)
 
     # Act
     cmd_ext.cifs_mount("//server/share", "/mnt/point", "myuser", "mypass", domain="mydomain")
 
     # Assert
-    calls = mock_session.run_cmd.call_args_list
-    verification.assert_equal(len(calls) >= 2, True)
+    commands = _run_commands(mock_session)
+    credentials_file = _credentials_file_of(commands)
 
-    # The second call should be the mount command
-    mount_call = calls[1]
-    args, _ = mount_call
-    cmd = args[0]
+    verification.assert_equal(_run_stdins(mock_session)[2], "username=myuser\npassword=mypass\ndomain=mydomain\n")
 
-    # Check for options: one comma separated -o argument with unquoted values
-    argv = shlex.split(cmd)
+    argv = shlex.split(commands[3])
     expected_argv = [
-        "mount", "-t", "cifs", "-o", "username=myuser,password=mypass,domain=mydomain",
+        "mount", "-t", "cifs", "-o", f"credentials={credentials_file}",
         "//server/share", "/mnt/point"
     ]
     verification.assert_equal(argv, expected_argv)
-    verification.assert_equal('"' in cmd, False)
+    verification.assert_equal('"' in commands[3], False)
 
 def test_bug_unpacking_order():
     """
@@ -273,37 +259,158 @@ def _run_commands(mock_session):
     return commands
 
 
+def _run_stdins(mock_session):
+    """
+        Returns the stdin passed with each command to the mocked session's run_cmd (None when there was none).
+    """
+    stdins = []
+    for _, kwargs in mock_session.run_cmd.call_args_list:
+        stdins.append(kwargs.get("stdin", None))
+    return stdins
+
+
+def _credentials_file_of(commands):
+    """
+        Returns the credentials file of a CIFS mount from the 'umask 077 && cat > <file>' command, after checking
+        that the file is in the private staging folder that the 'mkdir -m 700' command created.
+    """
+    mkstaging_argv = shlex.split(commands[1])
+    verification.assert_equal(mkstaging_argv[:3], ["mkdir", "-m", "700"])
+    staging_folder = mkstaging_argv[3]
+    verification.assert_true(re.fullmatch(r"/tmp/ccai-staging-[0-9a-f]{32}", staging_folder) is not None)
+
+    write_cmd = commands[2]
+    verification.assert_true(write_cmd.startswith("umask 077 && cat > "))
+    credentials_file = shlex.split(write_cmd[len("umask 077 && cat > "):])[0]
+    verification.assert_equal(posixpath.dirname(credentials_file), staging_folder)
+
+    verification.assert_equal(shlex.split(commands[-1]), ["rm", "-fr", staging_folder])
+    return credentials_file
+
+
 def test_cifs_mount_passes_credential_characters_literally():
     """
-        Spaces, quotes, backslashes and shell metacharacters in the credentials reach mount.cifs unchanged
-        inside the single mount option argument.
+        Spaces, quotes, backslashes and shell metacharacters in the credentials reach mount.cifs unchanged:
+        they are written to the credentials file over stdin and are on no command line.
     """
-    cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", ""), (0, "", "")])
+    password = 'pa"ss\\$(id)=x\'y'
+    cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", "")] * 5)
 
-    cmd_ext.cifs_mount("//server/share", "/mnt/point", "my user", 'pa"ss\\$(id)=x\'y')
+    cmd_ext.cifs_mount("//server/share", "/mnt/point", "my user", password)
 
-    argv = shlex.split(_run_commands(mock_session)[1])
-    verification.assert_equal(argv[:4], ["mount", "-t", "cifs", "-o"])
-    verification.assert_equal(argv[4], 'username=my user,password=pa"ss\\$(id)=x\'y')
-    verification.assert_equal(argv[5:], ["//server/share", "/mnt/point"])
+    commands = _run_commands(mock_session)
+    _credentials_file_of(commands)
+    verification.assert_equal(_run_stdins(mock_session)[2], f"username=my user\npassword={password}\n")
+    for cmd in commands:
+        verification.assert_true(password not in cmd)
+        verification.assert_true("$(id)" not in cmd)
 
 
-def test_cifs_mount_passes_a_password_with_a_comma_in_the_environment():
+def test_cifs_mount_passes_a_password_with_a_comma_in_the_credentials_file():
     """
-        mount.cifs cannot parse a password containing a comma from its options and reads it from the PASSWD
-        environment variable instead, so such a password is passed with ``env PASSWD=...`` and left out of
-        the ``-o`` option.
+        A password containing a comma, which mount.cifs cannot parse from its options, is passed in the
+        credentials file like any other, and neither in the ``-o`` option nor in PASSWD.
     """
-    cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", ""), (0, "", "")])
+    cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", "")] * 5)
 
     cmd_ext.cifs_mount("//server/share", "/mnt/point", "myuser", "pa,ss", domain="mydomain")
 
-    argv = shlex.split(_run_commands(mock_session)[1])
-    expected_argv = [
-        "env", "PASSWD=pa,ss", "mount", "-t", "cifs", "-o", "username=myuser,domain=mydomain",
-        "//server/share", "/mnt/point"
-    ]
-    verification.assert_equal(argv, expected_argv)
+    commands = _run_commands(mock_session)
+    _credentials_file_of(commands)
+    verification.assert_equal(_run_stdins(mock_session)[2], "username=myuser\npassword=pa,ss\ndomain=mydomain\n")
+    for cmd in commands:
+        verification.assert_true("pa,ss" not in cmd)
+        verification.assert_true("PASSWD" not in cmd)
+
+
+def test_cifs_mount_without_credentials_runs_a_plain_mount():
+    cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", "")] * 2)
+
+    cmd_ext.cifs_mount("//server/share", "/mnt/point")
+
+    commands = _run_commands(mock_session)
+    verification.assert_equal(len(commands), 2)
+    verification.assert_equal(shlex.split(commands[1]), ["mount", "-t", "cifs", "//server/share", "/mnt/point"])
+    verification.assert_equal(_run_stdins(mock_session), [None, None])
+
+
+def test_cifs_mount_removes_the_credentials_when_the_mount_fails():
+    cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", ""), (0, "", ""), (0, "", ""),
+                                                                   (32, "", "mount error(13): Permission denied"),
+                                                                   (0, "", "")])
+
+    raised = None
+    try:
+        cmd_ext.cifs_mount("//server/share", "/mnt/point", "myuser", "s3cret-value")
+    except CommandError as xcpt:
+        raised = xcpt
+
+    verification.assert_true(raised is not None)
+    commands = _run_commands(mock_session)
+    verification.assert_equal(len(commands), 5)
+    # The last command removes the staging folder that holds the credentials file
+    _credentials_file_of(commands)
+
+
+def test_cifs_mount_stops_when_the_staging_folder_cannot_be_created():
+    cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", ""), (1, "", "mkdir: File exists")])
+
+    raised = None
+    try:
+        cmd_ext.cifs_mount("//server/share", "/mnt/point", "myuser", "s3cret-value")
+    except CommandError as xcpt:
+        raised = xcpt
+
+    verification.assert_true(raised is not None)
+    # Nothing is written to, or mounted from, a folder that this mount did not create
+    verification.assert_equal(len(_run_commands(mock_session)), 2)
+    verification.assert_true("s3cret" not in str(raised))
+
+
+def test_cifs_mount_rejects_a_line_break_in_the_credentials():
+    for username, password, domain in [("my\nuser", "pass", None), ("myuser", "pa\nss", None), ("myuser", "pass", "dom\r")]:
+        cmd_ext, mock_session, mock_client = _create_cifs_command_ext([])
+
+        raised = None
+        try:
+            cmd_ext.cifs_mount("//server/share", "/mnt/point", username, password, domain=domain)
+        except SemanticError as xcpt:
+            raised = xcpt
+
+        verification.assert_true(raised is not None)
+        verification.assert_true("pa\nss" not in str(raised))
+        verification.assert_equal(mock_session.run_cmd.call_count, 0)
+
+
+def test_create_cifs_mount_command_never_puts_a_password_on_the_command_line():
+    # With a credentials file the command carries no credentials.
+    cmd = commandsext_module.create_cifs_mount_command("//server/share", "/mnt/point", credentials_file="/tmp/x/creds")
+    verification.assert_equal(shlex.split(cmd), ["mount", "-t", "cifs", "-o", "credentials=/tmp/x/creds",
+                                                 "//server/share", "/mnt/point"])
+
+
+def test_create_cifs_mount_command_keeps_the_deprecated_credentials_parameters():
+    """
+        Callers written against 1.5.0 that pass the credentials still get that release's command (deprecated);
+        combining them with a credentials file is refused without showing the password.
+    """
+    cmd = commandsext_module.create_cifs_mount_command("//server/share", "/mnt/point", username="myuser", password="s3cret")
+    verification.assert_equal(shlex.split(cmd), ["mount", "-t", "cifs", "-o", "username=myuser,password=s3cret",
+                                                 "//server/share", "/mnt/point"])
+
+    redacted = commandsext_module.create_cifs_mount_command("//server/share", "/mnt/point", username="myuser",
+                                                            password="s,3cret", redact_password=True)
+    verification.assert_equal(shlex.split(redacted), ["env", "PASSWD=***", "mount", "-t", "cifs", "-o", "username=myuser",
+                                                      "//server/share", "/mnt/point"])
+
+    raised = None
+    try:
+        commandsext_module.create_cifs_mount_command("//server/share", "/mnt/point", password="s3cret",
+                                                     credentials_file="/tmp/x/creds")
+    except SemanticError as xcpt:
+        raised = xcpt
+    verification.assert_true(raised is not None)
+    verification.assert_true("s3cret" not in str(raised))
 
 
 def test_cifs_mount_rejects_a_comma_in_the_username_or_domain():
@@ -327,15 +434,12 @@ def test_cifs_mount_rejects_a_comma_in_the_username_or_domain():
 
 def test_cifs_mount_failure_redacts_the_password():
     """
-        The command reported for a failing CIFS mount shows the password redacted, whether it was passed in
-        the ``-o`` option or in PASSWD.
+        The command reported for a failing CIFS mount names the credentials file and holds no password,
+        whatever characters the password has.
     """
-    cases = [
-        ("s3cret-value", "username=myuser,password=***"),
-        ("s3cret,value", "env 'PASSWD=***' mount -t cifs -o username=myuser"),
-    ]
-    for password, expected_text in cases:
-        cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", ""), (1, "MY_STDOUT", "MY_STDERR")])
+    for password in ["s3cret-value", "s3cret,value"]:
+        cmd_ext, mock_session, mock_client = _create_cifs_command_ext([(0, "", ""), (0, "", ""), (0, "", ""),
+                                                                       (1, "MY_STDOUT", "MY_STDERR"), (0, "", "")])
 
         raised = None
         try:
@@ -345,5 +449,5 @@ def test_cifs_mount_failure_redacts_the_password():
 
         verification.assert_equal(raised is not None, True)
         message = str(raised)
-        verification.assert_equal(expected_text in message, True)
+        verification.assert_equal("credentials=/tmp/ccai-staging-" in message, True)
         verification.assert_equal("s3cret" in message, False)
