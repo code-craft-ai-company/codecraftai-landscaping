@@ -43,6 +43,8 @@
 - **REQ-COORD-006**: Coordinators SHALL track expected vs found devices
 - **REQ-COORD-007**: Coordinators SHALL support protocol-specific operations
 - **REQ-COORD-008**: Coordinators SHALL manage device pools with thread-safe operations
+- **REQ-COORD-009**: Coordinators SHALL report a declared device that is positively not there as a `DeviceNotFoundResult` from `establish_connectivity`, distinct from a failed device; the operational layer SHALL raise `ConfigurationError` for not-found declared devices (listing failures too, if any) and `RuntimeError` for failed devices, and SHALL log both instead when `allow_missing_devices` is set
+- **REQ-COORD-010**: The integration layer SHALL provide a thread-safe `register_discovered_device(coordinator, friendly_id, device)` that adds a device discovered at run time to the integrated devices and, once they exist, the operational device pool; it SHALL raise `SemanticError` unless `allow_unknown_devices` is set and `ConfigurationError` for a different device with the same identity (re-registering the same object is a no-op)
 
 ### 2.3 Platform Support
 - **REQ-PLAT-001**: The system SHALL support Linux client implementations with full functionality

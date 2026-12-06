@@ -33,6 +33,12 @@ class CoordinatorCoupling(IntegrationCoupling):
 
     landscape = None
 
+    # A device coupling whose coordinator discovers devices sets this to 'True'.  When the activation
+    # parameters set 'allow_unknown_devices', the integration layer then creates its coordinator even if
+    # the configuration declares no device of its type (discovery mode), and the coordinator registers
+    # the devices that it discovers with 'LandscapeIntegrationLayer.register_discovered_device'.
+    discovers_unknown_devices: bool = False
+
     @classmethod
     def attach_to_framework(cls, **kwargs):
         """

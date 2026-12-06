@@ -14,7 +14,7 @@ __credits__ = []
 
 
 
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, NamedTuple, Optional, TYPE_CHECKING
 
 import collections.abc
 import threading
@@ -31,6 +31,31 @@ from ccai.landscaping.landscapedevice import LandscapeDevice
 
 if TYPE_CHECKING:
     from ccai.landscaping.landscape import Landscape
+
+
+class DeviceNotFoundResult(NamedTuple):
+    """
+        A result entry that a coordinator returns from :meth:`CoordinatorBase.establish_connectivity`
+        for a device that the configuration declares and that the coordinator positively determined
+        is not there (for example, a discovery protocol that did not find the declared device).
+
+        The other result entries keep the form ``(host, ipaddr, status, stdout, stderr, exc)`` and
+        mean a device that was found or contacted; such an entry with an exception, a ``False``
+        status or a non-zero status is a failure.  The :class:`LandscapeOperationalLayer` raises a
+        :class:`ConfigurationError` for declared devices that were not found and a ``RuntimeError``
+        for devices that failed, unless the activation parameters set ``allow_missing_devices``.
+        A device that could not be reached (such as an SSH host that does not answer) is a failure,
+        not a "not found", unless the coordinator can positively tell that it is not there.
+
+        :param host: The identity of the declared device that was not found, as the coordinator
+                     names it (for example, the host name or the declared UDN).
+        :param ipaddr: The IP address of the device, if the declaration has one.
+        :param detail: Optional text that tells how the coordinator looked for the device.
+    """
+    host: str
+    ipaddr: Optional[str] = None
+    detail: Optional[str] = None
+
 
 def resolve_user_credentials(landscape: "Landscape", users_config: Any) -> Optional[Dict[str, BaseCredential]]:
     """
@@ -238,7 +263,24 @@ class CoordinatorBase:
     def establish_connectivity(self, activation_params: LandscapeActivationParams):
         """
             Called by the :class:`LandscapeOperationalLayer` in order for the coordinator to be able to
-            verify connectivity with devices.
+            verify connectivity with devices.  A coordinator that discovers its devices does the
+            discovery here, as an SSH coordinator contacts its devices here.
+
+            :param activation_params: The activation parameters of the landscape.
+
+            :returns: A list with one result entry per device:
+
+                      * ``(host, ipaddr, status, stdout, stderr, exc)`` for a device that was found or
+                        contacted.  An entry with an exception, a ``False`` status or a non-zero status
+                        is a failure, which the operational layer raises as a ``RuntimeError``.
+                      * :class:`DeviceNotFoundResult` for a declared device that the coordinator
+                        positively determined is not there.  The operational layer raises a
+                        :class:`ConfigurationError` for it, because the configuration declares a device
+                        that does not exist.  The coordinator also lists the device in its
+                        :attr:`missing_devices`.
+
+                      With ``allow_missing_devices`` set in the activation parameters, both kinds are
+                      logged as errors instead of raised.
         """
         raise AbstractMethodError("establish_connectivity: must be overloaded by derived coordinator classes")
 
