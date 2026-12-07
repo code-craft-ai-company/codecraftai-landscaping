@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-landscaping"
-version = "1.6.0"
+version = "1.7.0"
 description = "Code Craft AI - Landscaping Package"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -25,7 +25,7 @@ dependencies = [
     "codecraftai-testbase>=1.0.0,<2.0.0",
     "codecraftai-dataprofiles>=1.0.0,<2.0.0",
     "codecraftai-networking>=1.0.0,<2.0.0",
-    "codecraftai-interop>=1.7.0,<2.0.0",
+    "codecraftai-interop>=1.7.0,<3.0.0",
     "codecraftai-integration-runtime>=1.0.0,<2.0.0",
 ]
 
